@@ -254,6 +254,82 @@ DIALOG_FOLLOW_FILE_MANAGER: false
 With `HOTKEY_DEBUG_LOG: true`, each step is logged with a `Dialog follow:`
 prefix in `hotkey-debug.log`.
 
+## File search through Everything (optional)
+
+DoRun can search the whole disk from the launcher itself, using the index that
+[Everything](https://www.voidtools.com) already maintains. The feature needs
+Everything **installed and running in the background** (the tray icon is
+enough; no search window is required) plus `Everything64.dll` from the
+Everything SDK. Everything's own index is reused, so DoRun adds no index of its
+own and about 0.1 MB of RAM.
+
+Results appear in the launcher list under the command matches, without joining
+the usage ranking: opening a file does not change `launch_history`.
+
+```yaml
+# Off by default. While off, the DLL is never loaded.
+FILE_SEARCH_ENABLED: true
+
+# Load the DLL at startup instead of on the first query (default: false).
+FILE_SEARCH_PRELOAD: false
+
+# Cap for one query.
+FILE_SEARCH_MAX_RESULTS: 200
+
+# Everything's own match options, passed through untouched.
+FILE_SEARCH_MATCH_PATH: false
+FILE_SEARCH_MATCH_CASE: false
+FILE_SEARCH_REGEX: false
+
+# Always appended to the query (Everything syntax, spaces mean AND),
+# e.g. '!\Temp' to exclude a folder.
+FILE_SEARCH_QUERY_SUFFIX: ''
+
+# Ctrl+Enter runs this with ${PATH} and ${FILE_DIR} expanded. The default
+# reveals the file in Explorer; point it at Total Commander if you prefer.
+FILE_SEARCH_REVEAL_COMMAND: 'explorer.exe /select,"${PATH}"'
+# FILE_SEARCH_REVEAL_COMMAND: 'C:\totalcmd\TOTALCMD64.EXE /O /T /L="${FILE_DIR}"'
+
+# Ctrl+F opens Everything's own window with the current query.
+# Same modifier syntax as Command.conf; empty or `none` disables it.
+OPEN_IN_EVERYTHING_HOTKEY: '^f'
+
+# Start Everything in the background once if a query finds it unreachable.
+FILE_AUTOSTART_EVERYTHING: false
+
+# Explicit DLL path; empty means "probe" (DoRun's own everything\ folder,
+# Everything's install directory, Program Files, then PATH).
+EVERYTHING_DLL: ''
+```
+
+Keys in the launcher:
+
+| Key | Action |
+|---|---|
+| typing | The query goes to Everything as-is, so `ext:`, `regex:`, `|` and `!` all work |
+| Enter | Open the selected file (with `VARS.VIEWER` when configured) |
+| Ctrl+Enter | `FILE_SEARCH_REVEAL_COMMAND` for the selected file |
+| Ctrl+F | Open Everything's own window with the current query |
+| `/find <text>` | Put `<text>` into the search box (Enter on the `/find` row clears it) |
+| Copy hotkey (`COPY_COMMAND_HOTKEY`) | Copy the file's full path when a file row is selected |
+
+Notes:
+
+- Queries shorter than two characters are not sent; they would match nearly
+  everything.
+- Files that the `DIR` scan already indexes (`.exe` / `.lnk`) keep their launcher
+  entry instead of showing up twice.
+- `Everything64.dll` is not part of Everything's installer; take it from
+  `Everything-SDK.zip` on voidtools.com (MIT), or install the
+  `everything-sdk` Scoop package, which puts it where DoRun probes.
+- The two packages differ only in how a missing DLL is reported: the static
+  build prints an install hint in the status line, the dynamic build stays
+  silent (its Scoop manifest depends on `everything-sdk`, so it should never
+  happen). The actual search code is identical.
+- Everything must not run elevated while DoRun runs unelevated; Windows blocks
+  cross-integrity messages (UIPI). The status line says so when it happens.
+- The Everything **Lite** build has no IPC and cannot be used.
+
 ## Configuration files
 
 DoRun uses two main config files:
@@ -356,6 +432,17 @@ term_wrapper:"${TERMINAL}" ${CWD_FLAG} cmd /k "${CMD}"
 - `CLIPBOARD_RICH_TEXT_AS_PLAIN`
 - `CLIPBOARD_HISTORY_IGNORE_PROCESSES`
 - `CLIPBOARD_EDIT_HOTKEY`
+- `FILE_SEARCH_ENABLED`
+- `FILE_SEARCH_PRELOAD`
+- `FILE_SEARCH_MAX_RESULTS`
+- `FILE_SEARCH_MATCH_PATH`
+- `FILE_SEARCH_MATCH_CASE`
+- `FILE_SEARCH_REGEX`
+- `FILE_SEARCH_QUERY_SUFFIX`
+- `FILE_SEARCH_REVEAL_COMMAND`
+- `OPEN_IN_EVERYTHING_HOTKEY`
+- `FILE_AUTOSTART_EVERYTHING`
+- `EVERYTHING_DLL`
 - `HISTORY_ENABLED`
 - `HISTORY_DB_PATH`
 - `HISTORY_RANK_SUM_LIMIT`

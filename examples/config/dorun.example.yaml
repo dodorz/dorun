@@ -118,6 +118,34 @@ ALIASES:
   # when FILE is missing, and SHORTCUT_MAP may be used on its own.
   #SHORTCUT_MAP: 'C:\~\.config\ShortcutMap.yaml'
 
+# File search through Everything (optional).
+#
+# Uses the index that Everything already maintains, so DoRun adds no index of
+# its own. Requires Everything to be installed and running in the background,
+# and Everything64.dll from Everything-SDK.zip (MIT) - the Everything installer
+# does not ship it. Results appear under the command matches in the launcher; a
+# Ctrl+Enter there reveals the file instead of opening it.
+FILE_SEARCH_ENABLED: false
+# Load Everything64.dll at startup instead of on the first query.
+FILE_SEARCH_PRELOAD: false
+# Cap for one query.
+FILE_SEARCH_MAX_RESULTS: 200
+# Everything's own match options, passed through untouched.
+FILE_SEARCH_MATCH_PATH: false
+FILE_SEARCH_MATCH_CASE: false
+FILE_SEARCH_REGEX: false
+# Always appended to the query (Everything syntax; spaces mean AND).
+FILE_SEARCH_QUERY_SUFFIX: ''
+# Ctrl+Enter: ${PATH} is the full path, ${FILE_DIR} its folder.
+FILE_SEARCH_REVEAL_COMMAND: 'explorer.exe /select,"${PATH}"'
+# Ctrl+F opens Everything's own window with the current query.
+OPEN_IN_EVERYTHING_HOTKEY: '^f'
+# Start Everything.exe -startup once when a query finds it unreachable.
+FILE_AUTOSTART_EVERYTHING: false
+# Explicit DLL path; empty = probe (DoRun's own everything\ folder, Everything's
+# install directory, Program Files, then PATH).
+EVERYTHING_DLL: ''
+
 HISTORY_ENABLED: 1
 HISTORY_DB_PATH: ''
 HISTORY_RANK_SUM_LIMIT: 5000

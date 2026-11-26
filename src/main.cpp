@@ -35,6 +35,7 @@
 #include <vector>
 
 #include "resource.h"
+#include "everything_search.h"
 
 namespace {
 
@@ -138,6 +139,34 @@ struct EditorConfig {
 
 struct ViewerConfig {
     std::wstring commandLine;
+};
+
+// File search through the Everything SDK (see everything_search.h). The feature
+// is off by default and costs nothing while it is off: the DLL is not loaded
+// until the first actual query.
+struct FileSearchConfig {
+    bool enabled = false;
+    // Load Everything64.dll at startup instead of on the first query.
+    bool preload = false;
+    // Explicit DLL override; empty means "probe the usual locations".
+    std::wstring dllPath;
+    // Result cap for one IPC round trip.
+    int maxResults = 200;
+    bool matchPath = false;
+    bool matchCase = false;
+    bool useRegex = false;
+    // Always appended to the user query (Everything's own syntax, e.g.
+    // `!\Temp` to exclude). Spaces mean AND there, so a plain suffix works.
+    std::wstring querySuffix;
+    // Start Everything.exe -startup once when a query finds it unreachable.
+    bool autoStartEverything = false;
+    // Launcher-scoped chord that opens Everything's own window with the query.
+    HotkeyConfig openInEverythingHotkey {};
+    bool openInEverythingHotkeyEnabled = true;
+    // Command used by Ctrl+Enter to reveal the selected file. ${PATH} and
+    // ${CWD} expand at launch time, so a Total Commander user can point it
+    // somewhere else.
+    std::wstring revealCommand = L"explorer.exe /select,\"${PATH}\"";
 };
 
 // Per-invocation aliasc stderr files. aliasc reports diagnostics such as a
@@ -408,6 +437,25 @@ struct AppState {
     std::unordered_map<std::wstring, std::wstring> commandVariables;
     std::unordered_map<std::wstring, LaunchItem> commandItemsByName;
     std::unordered_map<std::wstring, HistoryInfo> historyByKey;
+    // File search through Everything: config, the lazily loaded SDK client, the
+    // hits of the last query (the merged list is rebuilt from them) and the
+    // status line text shown when Everything is missing or not running.
+    FileSearchConfig fileSearchConfig {};
+    dorun::EverythingClient everythingClient;
+    std::vector<dorun::EverythingHit> fileResults;
+    std::wstring fileResultsQuery;
+    bool fileResultsValid = false;
+    std::wstring fileSearchStatus;
+    bool fileSearchAutoStarted = false;
+    int fileSearchRetryCount = 0;
+    // True when the retry timer is polling a process DoRun started itself, so
+    // running out of retries means "it never came up" instead of "still loading".
+    bool fileSearchRetryAfterAutoStart = false;
+    bool fileSearchDllFailureLogged = false;
+    // Lowered full paths of the DIR-scanned launcher items, so Everything hits
+    // that duplicate an existing command entry can be skipped (see
+    // FileHitDuplicatesLauncherItem). Rebuilt on every config reload.
+    std::unordered_set<std::wstring> scannedPathSet;
     std::vector<CronTask> cronTasks;
     std::vector<ManagedHotkey> managedHotkeys;
     std::vector<HotkeyRegistrationFailure> hotkeyRegistrationFailures;
@@ -467,6 +515,33 @@ constexpr UINT kMessageClipboardEditDone = WM_APP + 6;
 // Posted by the foreground WinEvent hook; wParam is the new foreground window.
 constexpr UINT kMessageForegroundChanged = WM_APP + 7;
 constexpr ULONGLONG kDeferredRefreshIdleDelayMs = 2000;
+// File search: the launcher list mixes command items and Everything hits, so
+// the two kinds are told apart by the tag stored in LB_SETITEMDATA. Command
+// items keep their plain index; file hits store kFileResultItemDataBase + i.
+constexpr LRESULT kFileResultItemDataBase = 0x20000000;
+
+// LB_SETITEMDATA discriminator: plain launcher items store their small index,
+// Everything rows store kFileResultItemDataBase + hit index. Comparing against
+// the base (not a single bit) keeps a hypothetical huge item index from being
+// mistaken for a file row.
+inline bool IsFileResultItemData(LRESULT itemData) {
+    return itemData != LB_ERR && itemData >= kFileResultItemDataBase;
+}
+
+inline size_t FileResultHitIndex(LRESULT itemData) {
+    return static_cast<size_t>(itemData - kFileResultItemDataBase);
+}
+
+// Shortest file query worth an IPC round trip: one character matches nearly the
+// whole disk and is never useful.
+constexpr size_t kMinFileQueryLength = 2;
+// The launcher-scoped chord that opens Everything's own window with the query.
+constexpr wchar_t kDefaultOpenInEverythingHotkey[] = L"^f";
+constexpr UINT_PTR kFileSearchRetryTimerId = 13;
+constexpr UINT kFileSearchRetryIntervalMs = 700;
+// 15 x 700 ms: Everything reads its database and catches up on the USN journal
+// before it answers with real data.
+constexpr int kFileSearchAutoStartRetryLimit = 15;
 constexpr ULONGLONG kItemsRefreshIntervalMs = 5ULL * 60ULL * 1000ULL;
 constexpr ULONGLONG kHistoryRefreshIntervalMs = 15ULL * 1000ULL;
 constexpr ULONGLONG kRefreshBlockAfterInputMs = 3000;
@@ -582,6 +657,7 @@ constexpr BuiltinCommandDefinition kBuiltinCommands[] = {
     { L"/config", L"Open DoRun.yaml", L"config" },
     { L"/cmdconfig", L"Open Command.conf", L"cmdconfig" },
     { L"/clipboard", L"Open clipboard history", L"clipboard" },
+    { L"/find", L"Search files with Everything", L"find" },
 };
 
 void RebuildResultList();
@@ -592,6 +668,15 @@ void LoadCronTasks();
 void LoadManagedHotkeys();
 void LoadCopyCommandHotkeyConfig();
 void LoadClipboardConfig();
+void LoadFileSearchConfig();
+void ApplyFileSearchConfig();
+void ShutdownFileSearch();
+void RefreshFileSearchResults(const std::wstring& query);
+void ResetFileSearchResults();
+bool LaunchFileSearchHit(size_t hitIndex);
+void RevealFileSearchHit(size_t hitIndex);
+void OpenQueryInEverything(std::wstring_view query);
+bool HandleOpenInEverythingHotkeyKeyDown(WPARAM vkCode, LPARAM keyData);
 void LoadConfigReloadConfig();
 void LoadDialogFollowConfig();
 void ConfigureDialogFollowHook();
@@ -634,6 +719,13 @@ std::optional<size_t> ClipboardEntryIndexToRow(size_t entryIndex);
 std::wstring BuildClipboardSearchHaystack(const ClipboardEntry& entry);
 std::optional<size_t> GetSelectedClipboardEntryIndex();
 std::wstring GetControlText(HWND window);
+std::wstring FormatFileSize(unsigned long long bytes);
+std::wstring FormatFileModified(const FILETIME& utc);
+void ReplaceAllOccurrences(std::wstring& text, std::wstring_view needle, const std::wstring& value);
+void RefreshScannedPathSet();
+bool FileHitDuplicatesLauncherItem(const std::wstring& fullPath);
+std::optional<size_t> GetSelectedFileResultIndex();
+void AppendFileSearchRows(size_t availableSlots);
 RECT ClipboardStarRectForRow(const RECT& row);
 void SortClipboardEntries();
 void ToggleClipboardEntryStar(size_t index);
@@ -2869,6 +2961,122 @@ void LoadClipboardConfig() {
         return;
     }
     g_state.clipboardConfig.hotkey = parsed;
+}
+
+// File search through Everything. Everything in this function only parses text:
+// the DLL is not touched here, so a disabled feature costs nothing at startup.
+// ApplyFileSearchConfig() (called after this) does the loading/unloading.
+void LoadFileSearchConfig() {
+    g_state.fileSearchConfig = FileSearchConfig {};
+
+    HotkeyConfig defaultHotkey {};
+    if (ParseManagedHotkeySpec(kDefaultOpenInEverythingHotkey, &defaultHotkey)) {
+        g_state.fileSearchConfig.openInEverythingHotkey = defaultHotkey;
+        g_state.fileSearchConfig.openInEverythingHotkeyEnabled = true;
+    } else {
+        g_state.fileSearchConfig.openInEverythingHotkeyEnabled = false;
+    }
+
+    const std::wstring content = LoadUtf8TextFile(FindConfigPath(kConfigFileName));
+    if (content.empty()) {
+        return;
+    }
+
+    if (const std::optional<bool> enabled = ParseYamlBool(content, L"FILE_SEARCH_ENABLED")) {
+        g_state.fileSearchConfig.enabled = *enabled;
+    }
+    if (const std::optional<bool> preload = ParseYamlBool(content, L"FILE_SEARCH_PRELOAD")) {
+        g_state.fileSearchConfig.preload = *preload;
+    }
+    if (const std::optional<std::wstring> dllPath = ParseYamlString(content, L"EVERYTHING_DLL")) {
+        g_state.fileSearchConfig.dllPath = ExpandEnvironmentVariables(Trim(*dllPath));
+    }
+    if (const std::optional<int> maxResults = ParseYamlInt(content, L"FILE_SEARCH_MAX_RESULTS")) {
+        g_state.fileSearchConfig.maxResults = std::clamp(*maxResults, 1, 1000);
+    }
+    if (const std::optional<bool> matchPath = ParseYamlBool(content, L"FILE_SEARCH_MATCH_PATH")) {
+        g_state.fileSearchConfig.matchPath = *matchPath;
+    }
+    if (const std::optional<bool> matchCase = ParseYamlBool(content, L"FILE_SEARCH_MATCH_CASE")) {
+        g_state.fileSearchConfig.matchCase = *matchCase;
+    }
+    if (const std::optional<bool> useRegex = ParseYamlBool(content, L"FILE_SEARCH_REGEX")) {
+        g_state.fileSearchConfig.useRegex = *useRegex;
+    }
+    if (const std::optional<std::wstring> suffix = ParseYamlString(content, L"FILE_SEARCH_QUERY_SUFFIX")) {
+        g_state.fileSearchConfig.querySuffix = Trim(*suffix);
+    }
+    if (const std::optional<bool> autoStart = ParseYamlBool(content, L"FILE_AUTOSTART_EVERYTHING")) {
+        g_state.fileSearchConfig.autoStartEverything = *autoStart;
+    }
+    if (const std::optional<std::wstring> reveal = ParseYamlString(content, L"FILE_SEARCH_REVEAL_COMMAND")) {
+        const std::wstring trimmed = Trim(*reveal);
+        if (!trimmed.empty()) {
+            g_state.fileSearchConfig.revealCommand = trimmed;
+        }
+    }
+
+    if (const std::optional<std::wstring> spec = ParseYamlString(content, L"OPEN_IN_EVERYTHING_HOTKEY")) {
+        const std::wstring trimmed = Trim(*spec);
+        const std::wstring lowercaseSpec = Lowercase(trimmed);
+        if (trimmed.empty() ||
+            trimmed == L"0" ||
+            lowercaseSpec == L"none" ||
+            lowercaseSpec == L"off" ||
+            lowercaseSpec == L"disabled") {
+            g_state.fileSearchConfig.openInEverythingHotkey = HotkeyConfig {};
+            g_state.fileSearchConfig.openInEverythingHotkeyEnabled = false;
+        } else {
+            HotkeyConfig parsed {};
+            if (ParseManagedHotkeySpec(trimmed, &parsed)) {
+                g_state.fileSearchConfig.openInEverythingHotkey = parsed;
+                g_state.fileSearchConfig.openInEverythingHotkeyEnabled = true;
+            } else {
+                AppendHotkeyDebugLog(L"Ignoring invalid OPEN_IN_EVERYTHING_HOTKEY: " + trimmed);
+                g_state.fileSearchConfig.openInEverythingHotkeyEnabled = false;
+            }
+        }
+    }
+}
+
+// Applies the parsed config: the only place that loads or unloads the SDK DLL.
+// Called after LoadFileSearchConfig() on startup and on every /reload, so
+// FILE_SEARCH_ENABLED: false always ends with the DLL unloaded and the lazy
+// property intact.
+void ApplyFileSearchConfig() {
+    g_state.everythingClient.SetDllPath(g_state.fileSearchConfig.dllPath);
+
+    if (!g_state.fileSearchConfig.enabled) {
+        ShutdownFileSearch();
+        return;
+    }
+
+    // A new DLL path (config change) or a previously failed load must retry.
+    g_state.everythingClient.Reload();
+    g_state.fileSearchDllFailureLogged = false;
+
+    if (g_state.fileSearchConfig.preload) {
+        dorun::EverythingSearchStatus status = dorun::EverythingSearchStatus::Ok;
+        if (g_state.everythingClient.Initialize(&status)) {
+            std::wstring line = L"File search: DLL loaded (preload) ";
+            line += g_state.everythingClient.DllPath();
+            AppendHotkeyDebugLog(line);
+        } else {
+            g_state.fileSearchDllFailureLogged = true;
+            AppendHotkeyDebugLog(L"File search: preload failed; the DLL will be retried on the first query.");
+        }
+    }
+}
+
+void ShutdownFileSearch() {
+    if (g_state.launcherWindow != nullptr) {
+        KillTimer(g_state.launcherWindow, kFileSearchRetryTimerId);
+    }
+    g_state.everythingClient.Reload();
+    ResetFileSearchResults();
+    g_state.fileSearchAutoStarted = false;
+    g_state.fileSearchRetryCount = 0;
+    g_state.fileSearchDllFailureLogged = false;
 }
 
 void LoadHistoryConfig() {
@@ -8571,6 +8779,11 @@ bool NotifyExistingInstanceAndExit() {
 
 void LoadBuiltinCommandItems() {
     for (const BuiltinCommandDefinition& command : kBuiltinCommands) {
+        // /find only exists when the feature is on: a disabled feature should be
+        // invisible, not a dead entry in the list.
+        if (std::wstring_view(command.token) == L"find" && !g_state.fileSearchConfig.enabled) {
+            continue;
+        }
         LaunchItem item {};
         item.name = std::wstring(command.name) + L" - " + command.description;
         item.commandLine = std::wstring(kBuiltinCommandPrefix) + command.token;
@@ -8591,6 +8804,28 @@ void AppendFilesystemItemWithDedup(
         return;
     }
     target.push_back(std::move(item));
+}
+
+// A file hit duplicates a launcher item when Everything returns the same path
+// (the DIR scan already indexes .exe/.lnk files). Those are skipped so the
+// command entry keeps its history ranking instead of being shadowed by a
+// history-less twin. The lowered path set is rebuilt on every config reload
+// (RefreshScannedPathSet), not per keystroke.
+bool FileHitDuplicatesLauncherItem(const std::wstring& fullPath) {
+    if (g_state.scannedPathSet.empty()) {
+        return false;
+    }
+    return g_state.scannedPathSet.find(Lowercase(fullPath)) != g_state.scannedPathSet.end();
+}
+
+void RefreshScannedPathSet() {
+    g_state.scannedPathSet.clear();
+    g_state.scannedPathSet.reserve(g_state.items.size());
+    for (const LaunchItem& item : g_state.items) {
+        if (item.sourceKind == ItemSourceKind::ScannedFile && !item.commandLine.empty()) {
+            g_state.scannedPathSet.insert(Lowercase(item.commandLine));
+        }
+    }
 }
 
 bool SaveFilesystemCache(const std::vector<LaunchItem>& scannedItems) {
@@ -8796,6 +9031,9 @@ bool ReloadItems(bool allowFilesystemCache) {
     LoadCronTasks();
     const bool loadedFilesystemCache = LoadFilesystemItems(allowFilesystemCache);
     LoadBuiltinCommandItems();
+    // The DIR-scanned set changes with the item list, so the file-search dedup
+    // index is rebuilt here (not on every keystroke).
+    RefreshScannedPathSet();
     return loadedFilesystemCache;
 }
 
@@ -8819,19 +9057,55 @@ void UpdateSelectedItemDescription() {
         return;
     }
 
+    // Everything unavailable (no DLL / not running / rejected query): the status
+    // is the only useful thing to show, whatever row is selected.
+    if (!g_state.fileSearchStatus.empty()) {
+        SetWindowTextW(g_state.descriptionText, g_state.fileSearchStatus.c_str());
+        return;
+    }
+
     const LRESULT selected = SendMessageW(g_state.resultList, LB_GETCURSEL, 0, 0);
     if (selected == LB_ERR) {
         SetWindowTextW(g_state.descriptionText, L"");
         return;
     }
 
-    const LRESULT itemIndex = SendMessageW(g_state.resultList, LB_GETITEMDATA, static_cast<WPARAM>(selected), 0);
-    if (itemIndex == LB_ERR || static_cast<size_t>(itemIndex) >= g_state.items.size()) {
+    const LRESULT itemData = SendMessageW(g_state.resultList, LB_GETITEMDATA, static_cast<WPARAM>(selected), 0);
+    if (itemData == LB_ERR) {
         SetWindowTextW(g_state.descriptionText, L"");
         return;
     }
 
-    SetWindowTextW(g_state.descriptionText, g_state.items[static_cast<size_t>(itemIndex)].description.c_str());
+    // Everything rows are tagged (kFileResultItemDataBase) and get the full
+    // path plus size/date, which is what the user needs before opening a hit.
+    if (IsFileResultItemData(itemData)) {
+        const size_t hitIndex = FileResultHitIndex(itemData);
+        if (hitIndex < g_state.fileResults.size()) {
+            const dorun::EverythingHit& hit = g_state.fileResults[hitIndex];
+            const std::wstring fullPath = dorun::EverythingClient::JoinPath(hit);
+            std::wstring preview = fullPath;
+            if (!hit.isFolder) {
+                preview += L"   ";
+                preview += FormatFileSize(hit.size);
+                const std::wstring modified = FormatFileModified(hit.modified);
+                if (!modified.empty()) {
+                    preview += L"   ";
+                    preview += modified;
+                }
+            }
+            SetWindowTextW(g_state.descriptionText, preview.c_str());
+            return;
+        }
+        SetWindowTextW(g_state.descriptionText, L"");
+        return;
+    }
+
+    if (static_cast<size_t>(itemData) >= g_state.items.size()) {
+        SetWindowTextW(g_state.descriptionText, L"");
+        return;
+    }
+
+    SetWindowTextW(g_state.descriptionText, g_state.items[static_cast<size_t>(itemData)].description.c_str());
 }
 
 void RequestResultListRebuild() {
@@ -8953,12 +9227,391 @@ struct RankedResult {
     std::wstring lastRunUtc;
 };
 
+// ---------------------------------------------------------------------------
+// File search through Everything (the SDK lives in everything_search.*).
+//
+// The results are *not* merged into launch_history: they are shown in the same
+// list but carry no rank/recency, so a file that was opened many times does not
+// climb above a command match. Keeping the two apart also means the history
+// database never learns about paths that only Everything knows.
+// ---------------------------------------------------------------------------
+
+// Replaces every occurrence of `needle` with `value`, left to right, without
+// rescanning the inserted text (so ${PATH} may contain ${CWD} literally).
+void ReplaceAllOccurrences(std::wstring& text, std::wstring_view needle, const std::wstring& value) {
+    size_t position = 0;
+    while ((position = text.find(needle, position)) != std::wstring::npos) {
+        text.replace(position, needle.size(), value);
+        position += value.size();
+    }
+}
+
+std::wstring FormatFileSize(unsigned long long bytes) {
+    // One decimal is enough for a 1-line preview; the exact byte count is not
+    // what the user is deciding on.
+    static constexpr unsigned long long kKB = 1024ULL;
+    static constexpr unsigned long long kMB = kKB * 1024ULL;
+    static constexpr unsigned long long kGB = kMB * 1024ULL;
+
+    wchar_t buffer[64] {};
+    if (bytes >= kGB) {
+        swprintf_s(buffer, L"%.1f GB", static_cast<double>(bytes) / static_cast<double>(kGB));
+    } else if (bytes >= kMB) {
+        swprintf_s(buffer, L"%.1f MB", static_cast<double>(bytes) / static_cast<double>(kMB));
+    } else if (bytes >= kKB) {
+        swprintf_s(buffer, L"%.1f KB", static_cast<double>(bytes) / static_cast<double>(kKB));
+    } else {
+        swprintf_s(buffer, L"%llu B", bytes);
+    }
+    return buffer;
+}
+
+std::wstring FormatFileModified(const FILETIME& utc) {
+    if (utc.dwHighDateTime == 0 && utc.dwLowDateTime == 0) {
+        return std::wstring();
+    }
+    FILETIME local {};
+    if (FileTimeToLocalFileTime(&utc, &local) == FALSE) {
+        return std::wstring();
+    }
+    SYSTEMTIME systemTime {};
+    if (FileTimeToSystemTime(&local, &systemTime) == FALSE) {
+        return std::wstring();
+    }
+    wchar_t buffer[64] {};
+    swprintf_s(buffer, L"%04u-%02u-%02u %02u:%02u",
+        systemTime.wYear, systemTime.wMonth, systemTime.wDay, systemTime.wHour, systemTime.wMinute);
+    return buffer;
+}
+
+void ResetFileSearchResults() {
+    g_state.fileResults.clear();
+    g_state.fileResultsQuery.clear();
+    g_state.fileResultsValid = false;
+    g_state.fileSearchStatus.clear();
+}
+
+// Asks Everything for the current query and fills g_state.fileResults. The
+// status line is set here so the rebuild only has to render it.
+void RefreshFileSearchResults(const std::wstring& query) {
+    if (!g_state.fileSearchConfig.enabled) {
+        ResetFileSearchResults();
+        return;
+    }
+
+    if (query.size() < kMinFileQueryLength) {
+        ResetFileSearchResults();
+        return;
+    }
+
+    // Reuse the last reply only for the exact same query text. The caller also
+    // clears fileResultsValid when the launcher is reopened, so a closed window
+    // never serves a stale index.
+    if (g_state.fileResultsValid && g_state.fileResultsQuery == query) {
+        return;
+    }
+
+    std::wstring effectiveQuery = query;
+    if (!g_state.fileSearchConfig.querySuffix.empty()) {
+        effectiveQuery.push_back(L' ');
+        effectiveQuery += g_state.fileSearchConfig.querySuffix;
+    }
+
+    std::vector<dorun::EverythingHit> hits;
+    dorun::EverythingSearchStatus status = dorun::EverythingSearchStatus::Ok;
+    DWORD sdkError = 0;
+    const ULONGLONG startTick = GetTickCount64();
+    const bool ok = g_state.everythingClient.Query(
+        effectiveQuery,
+        g_state.fileSearchConfig.matchPath,
+        g_state.fileSearchConfig.matchCase,
+        false,
+        g_state.fileSearchConfig.useRegex,
+        static_cast<unsigned int>(g_state.fileSearchConfig.maxResults),
+        &hits,
+        &status,
+        &sdkError);
+    const ULONGLONG elapsedMs = GetTickCount64() - startTick;
+
+    if (ok) {
+        g_state.fileResults = std::move(hits);
+        g_state.fileResultsQuery = query;
+        g_state.fileResultsValid = true;
+        g_state.fileSearchStatus.clear();
+        g_state.fileSearchAutoStarted = false;
+        g_state.fileSearchRetryCount = 0;
+        g_state.fileSearchRetryAfterAutoStart = false;
+        if (g_state.launcherWindow != nullptr) {
+            // A successful query ends the post-autostart polling (if any).
+            KillTimer(g_state.launcherWindow, kFileSearchRetryTimerId);
+        }
+        if (g_state.hotkey.debugLoggingEnabled) {
+            std::wstring line = L"File search: ";
+            line += std::to_wstring(g_state.fileResults.size());
+            line += L" hits in ";
+            line += std::to_wstring(elapsedMs);
+            line += L" ms for ";
+            line += effectiveQuery;
+            AppendHotkeyDebugLog(line);
+        }
+    } else {
+        // Failures are not cached: the SDK adapter remembers the IPC failure
+        // itself, so a retry is cheap, and starting Everything later heals by
+        // itself (ShowLauncher forgets the remembered failure).
+        g_state.fileResults.clear();
+        g_state.fileResultsQuery = query;
+        g_state.fileResultsValid = false;
+        switch (status) {
+        case dorun::EverythingSearchStatus::DllNotFound:
+#ifdef DORUN_STATIC_BUILD
+            // The static package is standalone: nothing else was installed for it,
+            // so say where the DLL comes from.
+            g_state.fileSearchStatus =
+                L"File search: Everything64.dll not found. Install the everything-sdk package "
+                L"(or Everything-SDK.zip from voidtools.com), then restart DoRun.";
+#else
+            // The dynamic-CRT package is distributed through Scoop, whose manifest
+            // depends on everything-sdk, so a missing DLL is not something the
+            // launcher should nag about: stay silent and only log it.
+            g_state.fileSearchStatus.clear();
+#endif
+            if (!g_state.fileSearchDllFailureLogged) {
+                g_state.fileSearchDllFailureLogged = true;
+                AppendHotkeyDebugLog(L"File search: DLL not found; file search stays inactive.");
+            }
+            break;
+        case dorun::EverythingSearchStatus::IpcUnavailable:
+            g_state.fileSearchStatus = L"File search: Everything is not running (or runs elevated while DoRun does not).";
+            if (g_state.fileSearchConfig.autoStartEverything && !g_state.fileSearchAutoStarted &&
+                g_state.launcherWindow != nullptr) {
+                // Bring the indexer up once, then poll: it has to read its
+                // database and catch up on the USN journal before it answers.
+                g_state.fileSearchAutoStarted = true;
+                g_state.fileSearchRetryCount = 0;
+                g_state.fileSearchRetryAfterAutoStart = true;
+                HANDLE started = g_state.everythingClient.StartEverythingBackground();
+                if (started != nullptr) {
+                    // Only the fact that it started matters; the process runs on
+                    // its own tray icon.
+                    CloseHandle(started);
+                    AppendHotkeyDebugLog(L"File search: started Everything.exe -startup; waiting for the index.");
+                    g_state.fileSearchStatus = L"Starting Everything\u2026";
+                    SetTimer(g_state.launcherWindow, kFileSearchRetryTimerId, kFileSearchRetryIntervalMs, nullptr);
+                } else {
+                    g_state.fileSearchStatus += L" Start it once, or enable 'Start Everything on system startup'.";
+                }
+            }
+            break;
+        case dorun::EverythingSearchStatus::QueryFailed:
+            g_state.fileSearchStatus = L"File search: Everything rejected the query.";
+            if (g_state.hotkey.debugLoggingEnabled) {
+                std::wstring line = L"File search: query failed, SDK error ";
+                line += std::to_wstring(sdkError);
+                AppendHotkeyDebugLog(line);
+            }
+            break;
+        case dorun::EverythingSearchStatus::IndexLoading:
+            // Transient: Everything is up but still loading its index. Poll with
+            // the same timer the autostart path uses so the list fills in by
+            // itself once the index is ready. The retry budget is counted by the
+            // timer only (one tick = one retry).
+            g_state.fileSearchStatus = L"File search: Everything is still loading its index\u2026";
+            if (g_state.launcherWindow != nullptr &&
+                g_state.fileSearchRetryCount <= kFileSearchAutoStartRetryLimit) {
+                SetTimer(g_state.launcherWindow, kFileSearchRetryTimerId, kFileSearchRetryIntervalMs, nullptr);
+            }
+            break;
+        default:
+            g_state.fileSearchStatus.clear();
+            break;
+        }
+    }
+}
+
+bool LaunchFileSearchHit(size_t hitIndex) {
+    if (hitIndex >= g_state.fileResults.size()) {
+        return false;
+    }
+    const std::wstring path = dorun::EverythingClient::JoinPath(g_state.fileResults[hitIndex]);
+    if (path.empty()) {
+        return false;
+    }
+    const bool launched = g_state.viewerConfig.commandLine.empty()
+        ? OpenPathInShell(path)
+        : OpenPathWithConfiguredViewer(path);
+    if (launched) {
+        AppendHotkeyDebugLog(L"File search: opened " + path);
+        HideLauncher();
+    }
+    return launched;
+}
+
+void RevealFileSearchHit(size_t hitIndex) {
+    if (hitIndex >= g_state.fileResults.size()) {
+        return;
+    }
+    const std::wstring path = dorun::EverythingClient::JoinPath(g_state.fileResults[hitIndex]);
+    if (path.empty()) {
+        return;
+    }
+
+    std::filesystem::path asPath(path);
+    const std::wstring directory = asPath.parent_path().wstring();
+
+    // ${PATH} and ${FILE_DIR} are substituted first (they are file-search
+    // specific), then the shared ${CMD}/${CWD} expansion of Command.conf runs
+    // on what is left.
+    std::wstring command = g_state.fileSearchConfig.revealCommand;
+    ReplaceAllOccurrences(command, L"${PATH}", path);
+    ReplaceAllOccurrences(command, L"${FILE_DIR}", directory);
+    command = ExpandRuntimeVariables(command, path, directory);
+    if (command.empty()) {
+        return;
+    }
+
+    if (LaunchProcessCommand(command, directory, SW_SHOWNORMAL, NORMAL_PRIORITY_CLASS)) {
+        AppendHotkeyDebugLog(L"File search: revealed " + path);
+        HideLauncher();
+    }
+}
+
+// Escapes one argument for a Windows command line (the CommandLineToArgvW rules
+// Every Windows program, including Everything, uses).
+std::wstring QuoteWindowsArgument(std::wstring_view argument) {
+    std::wstring quoted;
+    quoted.reserve(argument.size() + 2);
+    quoted.push_back(L'"');
+    size_t backslashes = 0;
+    for (const wchar_t ch : argument) {
+        if (ch == L'\\') {
+            ++backslashes;
+            continue;
+        }
+        if (ch == L'"') {
+            quoted.append(backslashes * 2 + 1, L'\\');
+            quoted.push_back(L'"');
+            backslashes = 0;
+            continue;
+        }
+        quoted.append(backslashes, L'\\');
+        backslashes = 0;
+        quoted.push_back(ch);
+    }
+    quoted.append(backslashes * 2, L'\\');
+    quoted.push_back(L'"');
+    return quoted;
+}
+
+// Opens Everything's own window with the query. Used by Ctrl+F: it is the
+// "I want Everything's full UI for this search" escape hatch.
+void OpenQueryInEverything(std::wstring_view query) {
+    const std::wstring trimmed = Trim(std::wstring(query));
+    if (trimmed.empty()) {
+        return;
+    }
+    const std::wstring arguments = L"-search " + QuoteWindowsArgument(trimmed);
+    if (g_state.everythingClient.RunEverythingExe(arguments)) {
+        AppendHotkeyDebugLog(L"File search: opened Everything with \"" + trimmed + L"\"");
+        HideLauncher();
+    }
+}
+
+// Launcher-scoped Ctrl+F. Handled from the message loop so it also works while
+// a child control has focus, like the copy-command hotkey.
+bool HandleOpenInEverythingHotkeyKeyDown(WPARAM vkCode, LPARAM keyData) {
+    const FileSearchConfig& config = g_state.fileSearchConfig;
+    if (!config.enabled || !config.openInEverythingHotkeyEnabled) {
+        return false;
+    }
+    if (vkCode != config.openInEverythingHotkey.vk) {
+        return false;
+    }
+    if (IsWindowVisible(g_state.launcherWindow) == FALSE) {
+        return false;
+    }
+    if (!AreHotkeyModifiersPressed(config.openInEverythingHotkey.modifiers)) {
+        return false;
+    }
+
+    constexpr LPARAM kPreviousKeyStateBit = 1LL << 30;
+    if ((keyData & kPreviousKeyStateBit) != 0) {
+        return true;
+    }
+
+    const std::wstring query = ParseLauncherQuery(GetControlText(g_state.searchEdit)).text;
+    if (query.empty()) {
+        return true;
+    }
+    OpenQueryInEverything(query);
+    return true;
+}
+
+// Returns the file hit index when the selected row is a file result.
+std::optional<size_t> GetSelectedFileResultIndex() {
+    if (g_state.resultList == nullptr) {
+        return std::nullopt;
+    }
+    const LRESULT selected = SendMessageW(g_state.resultList, LB_GETCURSEL, 0, 0);
+    if (selected == LB_ERR) {
+        return std::nullopt;
+    }
+    const LRESULT itemData = SendMessageW(g_state.resultList, LB_GETITEMDATA, static_cast<WPARAM>(selected), 0);
+    if (!IsFileResultItemData(itemData)) {
+        return std::nullopt;
+    }
+    const size_t hitIndex = FileResultHitIndex(itemData);
+    if (hitIndex >= g_state.fileResults.size()) {
+        return std::nullopt;
+    }
+    return hitIndex;
+}
+
+void AppendFileSearchRows(size_t availableSlots) {
+    if (availableSlots == 0 || g_state.fileResults.empty()) {
+        return;
+    }
+    size_t added = 0;
+    for (size_t index = 0; index < g_state.fileResults.size() && added < availableSlots; ++index) {
+        const dorun::EverythingHit& hit = g_state.fileResults[index];
+        const std::wstring fullPath = dorun::EverythingClient::JoinPath(hit);
+        // A .exe/.lnk that the DIR scan already indexed keeps its launcher
+        // entry (with history ranking) instead of getting a second row here.
+        if (!hit.isFolder && FileHitDuplicatesLauncherItem(fullPath)) {
+            continue;
+        }
+        const std::wstring& rowName = hit.fileName.empty() ? fullPath : hit.fileName;
+        const LRESULT inserted = SendMessageW(
+            g_state.resultList, LB_ADDSTRING, 0, reinterpret_cast<LPARAM>(rowName.c_str()));
+        if (inserted >= 0) {
+            SendMessageW(
+                g_state.resultList,
+                LB_SETITEMDATA,
+                static_cast<WPARAM>(inserted),
+                static_cast<LPARAM>(kFileResultItemDataBase + static_cast<LRESULT>(index)));
+            ++added;
+        }
+    }
+}
+
 void RebuildResultList() {
     const ParsedLauncherQuery parsedQuery = ParseLauncherQuery(GetControlText(g_state.searchEdit));
     const std::wstring query = parsedQuery.text;
     const bool builtinQuery = !query.empty() && query.front() == L'/';
     const std::wstring normalizedQuery = Lowercase(query);
     std::vector<std::wstring> normalizedTokens = SplitQueryTokens(normalizedQuery);
+
+    // File search: fill g_state.fileResults for the current query before the
+    // list is rebuilt. Nothing is queried for slash commands (those have their
+    // own namespace), and the cached result is reused while the query is
+    // unchanged (arrow keys and re-renders must not re-run the IPC round trip).
+    const bool wantsFileSearch = g_state.fileSearchConfig.enabled && !builtinQuery;
+    if (wantsFileSearch) {
+        RefreshFileSearchResults(query);
+    } else if (builtinQuery) {
+        // Slash commands have their own namespace: no file rows, and a stale
+        // "Everything is not running" status must not cover their preview.
+        ResetFileSearchResults();
+    }
 
     ULONGLONG nowTicks = 0;
     if (g_state.historyConfig.recencyEnabled) {
@@ -9050,6 +9703,12 @@ void RebuildResultList() {
         if (inserted >= 0) {
             SendMessageW(g_state.resultList, LB_SETITEMDATA, static_cast<WPARAM>(inserted), static_cast<LPARAM>(result.itemIndex));
         }
+    }
+
+    // Everything hits go below the command matches, never into the ranking: the
+    // launcher list is one list but the two sources keep their own order.
+    if (wantsFileSearch) {
+        AppendFileSearchRows(kMaxDisplayedResults);
     }
 
     if (SendMessageW(g_state.resultList, LB_GETCOUNT, 0, 0) > 0) {
@@ -9184,6 +9843,7 @@ void ReloadAllConfiguration(bool hideLauncherOnSuccess) {
     LoadManagedHotkeys();
     LoadCopyCommandHotkeyConfig();
     LoadClipboardConfig();
+    LoadFileSearchConfig();
     LoadConfigReloadConfig();
     LoadDialogFollowConfig();
     RefreshMonitoredConfigFiles();
@@ -9194,6 +9854,7 @@ void ReloadAllConfiguration(bool hideLauncherOnSuccess) {
     RegisterManagedHotkeys();
     ConfigureKeyboardHook();
     ConfigureDialogFollowHook();
+    ApplyFileSearchConfig();
     ShowHotkeyRegistrationFailures();
     if (g_state.clipboardConfig.enabled) {
         LoadClipboardEntriesFromFile();
@@ -9270,6 +9931,12 @@ bool LaunchConfiguredItem(const LaunchItem& item, bool hideLauncherOnSuccess, st
         } else if (command == L"builtin:clipboard") {
             ShowClipboardHistory();
             return true;
+        } else if (command == L"builtin:find") {
+            // Enter on the /find row: clear the box so the next keystrokes are
+            // the file query, instead of leaving "/find" in the search text.
+            SetWindowTextW(g_state.searchEdit, L"");
+            ShowCopyFeedback(L"Type to search files with Everything.");
+            return true;
         }
 
         if (success && hideLauncherOnSuccess) {
@@ -9329,6 +9996,22 @@ bool LaunchBuiltinQueryCommand(std::wstring_view query) {
     const std::wstring commandName = Lowercase(commandText.substr(0, commandEnd));
     const std::wstring arguments = commandEnd == std::wstring::npos ? L"" : Trim(commandText.substr(commandEnd + 1));
 
+    if (commandName == L"find") {
+        if (!g_state.fileSearchConfig.enabled) {
+            ShowCopyFeedback(L"/find needs FILE_SEARCH_ENABLED: true in DoRun.yaml.");
+            return true;
+        }
+        // Rewrite the search box so the rebuild picks the argument up as a
+        // normal query; the launcher is already open, so nothing is hidden.
+        if (!arguments.empty() && g_state.searchEdit != nullptr) {
+            SetWindowTextW(g_state.searchEdit, arguments.c_str());
+            SendMessageW(g_state.searchEdit, EM_SETSEL, static_cast<WPARAM>(arguments.size()), static_cast<LPARAM>(arguments.size()));
+            KillTimer(g_state.launcherWindow, kSearchDebounceTimerId);
+            RequestResultListRebuild();
+        }
+        return true;
+    }
+
     if (commandName == L"view") {
         if (arguments.empty()) {
             return false;
@@ -9377,14 +10060,20 @@ void LaunchSelectedItem() {
     if (selected == LB_ERR) {
         return;
     }
-    const LRESULT itemIndex = SendMessageW(g_state.resultList, LB_GETITEMDATA, static_cast<WPARAM>(selected), 0);
-    if (itemIndex == LB_ERR) {
+
+    if (const std::optional<size_t> hitIndex = GetSelectedFileResultIndex()) {
+        LaunchFileSearchHit(*hitIndex);
+        return;
+    }
+
+    const LRESULT itemData = SendMessageW(g_state.resultList, LB_GETITEMDATA, static_cast<WPARAM>(selected), 0);
+    if (itemData == LB_ERR) {
         return;
     }
     // Read the prefix from the live search box so a forced-visible console is
     // honored even when the debounced result rebuild has not run yet.
     LaunchItemByIndex(
-        static_cast<size_t>(itemIndex),
+        static_cast<size_t>(itemData),
         ParseLauncherQuery(GetControlText(g_state.searchEdit)).showCommand);
 }
 
@@ -9396,11 +10085,12 @@ std::optional<size_t> GetSelectedItemIndex() {
     if (selected == LB_ERR) {
         return std::nullopt;
     }
-    const LRESULT itemIndex = SendMessageW(g_state.resultList, LB_GETITEMDATA, static_cast<WPARAM>(selected), 0);
-    if (itemIndex == LB_ERR || static_cast<size_t>(itemIndex) >= g_state.items.size()) {
+    const LRESULT itemData = SendMessageW(g_state.resultList, LB_GETITEMDATA, static_cast<WPARAM>(selected), 0);
+    if (itemData == LB_ERR || IsFileResultItemData(itemData) ||
+        static_cast<size_t>(itemData) >= g_state.items.size()) {
         return std::nullopt;
     }
-    return static_cast<size_t>(itemIndex);
+    return static_cast<size_t>(itemData);
 }
 
 // Builds the command line that would be executed for the given item, with alias
@@ -9955,6 +10645,22 @@ void CopySelectedCommandLine() {
         return;
     }
 
+    // A file row has no command line, but its full path is exactly what a copy
+    // from the launcher should put on the clipboard.
+    if (const std::optional<size_t> hitIndex = GetSelectedFileResultIndex()) {
+        const std::wstring path = dorun::EverythingClient::JoinPath(g_state.fileResults[*hitIndex]);
+        if (path.empty()) {
+            return;
+        }
+        if (CopyTextToClipboard(path)) {
+            AppendHotkeyDebugLog(L"Copied file path: " + path);
+            ShowCopyFeedback(L"Copied: " + path);
+        } else {
+            ShowCopyFeedback(L"Failed to copy the file path to the clipboard.");
+        }
+        return;
+    }
+
     const std::optional<size_t> index = GetSelectedItemIndex();
     if (!index) {
         return;
@@ -10029,7 +10735,8 @@ LRESULT CALLBACK SearchEditProc(HWND window, UINT message, WPARAM wParam, LPARAM
     }
     if (message == WM_KEYDOWN) {
         RecordSearchInputActivity();
-        if ((GetKeyState(VK_CONTROL) & 0x8000) != 0 && wParam == 'Q') {
+        const bool controlDown = (GetKeyState(VK_CONTROL) & 0x8000) != 0;
+        if (controlDown && wParam == 'Q') {
             PostQuitMessage(0);
             return 0;
         }
@@ -10040,6 +10747,14 @@ LRESULT CALLBACK SearchEditProc(HWND window, UINT message, WPARAM wParam, LPARAM
         if (wParam == VK_DOWN) {
             MoveSelection(1);
             return 0;
+        }
+        // Ctrl+Enter reveals the selected Everything hit instead of opening it.
+        // For a launcher item it keeps its old meaning (the item's own launch).
+        if (wParam == VK_RETURN && controlDown && g_state.fileSearchConfig.enabled) {
+            if (const std::optional<size_t> hitIndex = GetSelectedFileResultIndex()) {
+                RevealFileSearchHit(*hitIndex);
+                return 0;
+            }
         }
         if (wParam == VK_RETURN) {
             if (!LaunchBuiltinQueryCommand(ParseLauncherQuery(GetControlText(g_state.searchEdit)).text)) {
@@ -10072,6 +10787,17 @@ void ShowLauncher() {
     RecordSearchInputActivity();
     StartVisibilityTimer();
     ArmDeferredRefresh();
+    // Everything's index keeps changing while the launcher is closed, so the
+    // cached hits from the previous session are not reused: the next rebuild
+    // asks again. A previous "not running" failure is also forgotten, so a
+    // user who starts Everything in the meantime gets results right away.
+    if (g_state.fileSearchConfig.enabled) {
+        g_state.fileResultsValid = false;
+        g_state.everythingClient.ForgetIpcFailure();
+        g_state.fileSearchAutoStarted = false;
+        // A new launcher session gets a fresh retry budget for "index loading".
+        g_state.fileSearchRetryCount = 0;
+    }
 }
 
 void PaintLauncherSurface(HDC dc, const RECT& bounds) {
@@ -10198,6 +10924,32 @@ LRESULT CALLBACK LauncherWindowProc(HWND window, UINT message, WPARAM wParam, LP
         }
         if (wParam == kCopyFeedbackTimerId) {
             ClearCopyFeedback();
+            return 0;
+        }
+        if (wParam == kFileSearchRetryTimerId) {
+            // Polling after FILE_AUTOSTART_EVERYTHING started Everything. The
+            // first tries can still answer with IpcUnavailable while the index
+            // is loading, so the retry ends when a query actually succeeds.
+            if (!IsWindowVisible(g_state.launcherWindow)) {
+                KillTimer(g_state.launcherWindow, kFileSearchRetryTimerId);
+                return 0;
+            }
+            if (++g_state.fileSearchRetryCount > kFileSearchAutoStartRetryLimit) {
+                KillTimer(g_state.launcherWindow, kFileSearchRetryTimerId);
+                if (g_state.fileSearchRetryAfterAutoStart) {
+                    g_state.fileSearchStatus = L"File search: Everything did not come up. Start it manually.";
+                } else {
+                    g_state.fileSearchStatus = L"File search: Everything is still loading its index. Type to retry.";
+                }
+                g_state.fileSearchRetryAfterAutoStart = false;
+                UpdateSelectedItemDescription();
+                return 0;
+            }
+            // Everything may have finished loading: forget the remembered IPC
+            // failure and let the normal rebuild retry.
+            g_state.everythingClient.ForgetIpcFailure();
+            g_state.fileResultsValid = false;
+            RequestResultListRebuild();
             return 0;
         }
         break;
@@ -11253,6 +12005,7 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int) {
         RegisterManagedHotkeys();
         ConfigureKeyboardHook();
         ConfigureDialogFollowHook();
+        ApplyFileSearchConfig();
         ShowHotkeyRegistrationFailures();
         if (g_state.clipboardConfig.enabled) {
             LoadClipboardEntriesFromFile();
@@ -11272,7 +12025,8 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int) {
     while (GetMessageW(&message, nullptr, 0, 0) > 0) {
         if ((message.message == WM_KEYDOWN || message.message == WM_SYSKEYDOWN) &&
             IsChildOrSameWindow(g_state.launcherWindow, message.hwnd) &&
-            HandleCopyCommandHotkeyKeyDown(message.wParam, message.lParam)) {
+            (HandleCopyCommandHotkeyKeyDown(message.wParam, message.lParam) ||
+             HandleOpenInEverythingHotkeyKeyDown(message.wParam, message.lParam))) {
             continue;
         }
         TranslateMessage(&message);
@@ -11286,6 +12040,9 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int) {
     UninstallKeyboardHook();
     UninstallDialogFollowHook();
     CloseCronTaskProcessHandles();
+    // Release the Everything SDK DLL (and its hidden reply window) before the
+    // remaining UI objects are destroyed.
+    ShutdownFileSearch();
     if (g_state.searchFont != nullptr) {
         DeleteObject(g_state.searchFont);
         g_state.searchFont = nullptr;
