@@ -133,7 +133,11 @@ std::wstring EverythingInstallPathFromRegistry() {
         L"InstallPath",
         L"Path",
     };
-    static constexpr HKEY kRoots[] = { HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE };
+    // HKEY_CURRENT_USER / HKEY_LOCAL_MACHINE expand to integer-to-pointer
+    // casts, which are not constant expressions: a constexpr array here fails
+    // with C2131 on MSVC. static const keeps the same lifetime without the
+    // constant-evaluation requirement.
+    static const HKEY kRoots[] = { HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE };
     static constexpr const wchar_t* kKeyPath = L"Software\\voidtools\\Everything";
 
     for (const HKEY root : kRoots) {
