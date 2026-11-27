@@ -163,6 +163,8 @@ INDEX_EXTENSIONS:
   - '.lnk'
 
 # Each indexed directory is defined once and can override the globals above.
+# PATH accepts `%VAR%` and `${VARS}` (e.g. '%APPDATA%\Microsoft\Windows\Start Menu\');
+# a relative PATH resolves against this file. INDEX_EXCLUDE_DIRS expands the same way.
 DIR:
   - PATH: 'C:\Windows\System32'
     INDEX_RECURSIVE: false

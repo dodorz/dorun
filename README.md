@@ -476,11 +476,11 @@ Color settings use `#RRGGBB` or `RRGGBB`.
 - `INDEX_INCLUDE_PATHEXT`
 - `INDEX_EXTENSIONS`
 - `DIR` blocks with:
-  - `PATH`
+  - `PATH` (supports `%VAR%` and `${VARS}`, e.g. `%APPDATA%\Microsoft\Windows\Start Menu\`; a relative path resolves against `DoRun.yaml`)
   - `INDEX_RECURSIVE`
   - `INDEX_INCLUDE_PATHEXT`
   - `INDEX_EXTENSIONS`
-  - `INDEX_EXCLUDE_DIRS`
+  - `INDEX_EXCLUDE_DIRS` (same expansion as `PATH`)
 
 If no scan directories are configured, DoRun defaults to indexing:
 
@@ -489,6 +489,9 @@ If no scan directories are configured, DoRun defaults to indexing:
 - `C:\Program Files (x86)`
 
 Default indexed file types are `.exe` and `.lnk`, with optional `PATHEXT` support.
+A `PATH` that does not resolve to a directory is skipped and reported in
+`%LOCALAPPDATA%\DoRun\scan-directories.log` (and in the hotkey debug log), so a
+typo is not mistaken for "the launcher stopped indexing that folder".
 
 ## `Command.conf`
 

@@ -428,6 +428,11 @@ struct AppState {
     bool suppressHookWinKeyUp = false;
     DWORD pendingHookWinKey = 0;
     std::vector<ScanDirectoryConfig> scanDirectories;
+    // DIR entries whose resolved path is not a directory. Empty after a healthy
+    // config; the last reported state is kept so a persistent typo is logged
+    // once per config change instead of on every rescan.
+    std::vector<std::wstring> unresolvedScanDirectories;
+    std::vector<std::wstring> reportedUnresolvedScanDirectories;
     std::vector<LaunchItem> items;
     HistoryConfig historyConfig {};
     LauncherAppearanceConfig launcherAppearance {};
@@ -2167,6 +2172,17 @@ std::wstring GetHotkeyDebugLogPath() {
     return (std::filesystem::path(localAppDataDirectory) / L"hotkey-debug.log").wstring();
 }
 
+// DIR paths that do not resolve are not fatal, so they never open a dialog, but
+// they still have to be discoverable after the fact: unlike the opt-in hotkey
+// log, this file is always written when a DIR PATH is unusable.
+std::wstring GetScanDirectoryNoticePath() {
+    const std::wstring localAppDataDirectory = GetLocalAppDataDirectory();
+    if (localAppDataDirectory.empty()) {
+        return (std::filesystem::path(GetModuleDirectory()) / L"scan-directories.log").wstring();
+    }
+    return (std::filesystem::path(localAppDataDirectory) / L"scan-directories.log").wstring();
+}
+
 std::wstring EscapeCacheField(std::wstring_view value) {
     std::wstring escaped;
     escaped.reserve(value.size());
@@ -3687,6 +3703,7 @@ void EnsureDefaultDirectories() {
 
 void LoadScanDirectories(const std::wstring& content) {
     g_state.scanDirectories.clear();
+    g_state.unresolvedScanDirectories.clear();
     const std::unordered_set<std::wstring> globalExtensions = LoadExecutableExtensions(content);
     bool globalRecursive = true;
     if (!content.empty()) {
@@ -3708,6 +3725,11 @@ void LoadScanDirectories(const std::wstring& content) {
         return;
     }
 
+    // DIR entries are configured paths like any other: `%APPDATA%` and
+    // `${VARS}` have to expand, or a literal `%APPDATA%\...\Start Menu\` is
+    // never a directory and the whole block is skipped without a word. A relative
+    // PATH resolves against the config file, matching ALIASES.FILE.
+    const std::wstring configPath = FindConfigPath(kConfigFileName);
     for (const std::wstring& block : ParseYamlSequenceMapBlocks(content, L"DIR")) {
         const std::optional<std::wstring> path = ParseYamlString(block, L"PATH");
         if (!path || path->empty()) {
@@ -3715,7 +3737,10 @@ void LoadScanDirectories(const std::wstring& content) {
         }
 
         ScanDirectoryConfig directory {};
-        directory.path = *path;
+        directory.path = ResolveConfiguredPath(*path, configPath);
+        if (directory.path.empty()) {
+            directory.path = Trim(*path);
+        }
         applyDefaults(directory);
         if (const std::optional<bool> recursive = ParseYamlBool(block, L"INDEX_RECURSIVE")) {
             directory.recursive = *recursive;
@@ -3730,10 +3755,19 @@ void LoadScanDirectories(const std::wstring& content) {
             directory.extensions = BuildExecutableExtensions(includePathExt.value_or(true), effectiveExtensions);
         }
         for (const std::wstring& excludedDirectory : ParseYamlStringArray(block, L"INDEX_EXCLUDE_DIRS")) {
-            std::wstring normalizedExcludedDirectory = ResolveExcludedDirectoryPath(directory.path, excludedDirectory);
+            const std::wstring expandedExcludedDirectory =
+                ExpandEnvironmentVariables(ExpandCommandVariables(excludedDirectory));
+            std::wstring normalizedExcludedDirectory = ResolveExcludedDirectoryPath(directory.path, expandedExcludedDirectory);
             if (!normalizedExcludedDirectory.empty()) {
                 directory.excludedDirectories.push_back(std::move(normalizedExcludedDirectory));
             }
+        }
+        // Remember directories that are missing so the scan can report them once.
+        // Skipping them silently is what made a broken PATH look like "the
+        // launcher stopped indexing the Start Menu".
+        std::error_code pathError;
+        if (!std::filesystem::is_directory(directory.path, pathError) || pathError) {
+            g_state.unresolvedScanDirectories.push_back(directory.path);
         }
         g_state.scanDirectories.push_back(std::move(directory));
     }
@@ -3743,6 +3777,31 @@ void LoadScanDirectories(const std::wstring& content) {
         for (ScanDirectoryConfig& directory : g_state.scanDirectories) {
             applyDefaults(directory);
         }
+    }
+
+    // A DIR PATH that resolved to nothing used to be skipped in silence, which
+    // looked exactly like "the launcher stopped indexing the Start Menu". Report
+    // each distinct set once: a rescan repeats the same list, a config fix
+    // changes it, and the message then stops appearing.
+    if (g_state.unresolvedScanDirectories != g_state.reportedUnresolvedScanDirectories) {
+        const bool cleared = g_state.unresolvedScanDirectories.empty() &&
+            !g_state.reportedUnresolvedScanDirectories.empty();
+        std::wstring outline;
+        for (const std::wstring& unresolvedPath : g_state.unresolvedScanDirectories) {
+            const std::wstring line = L"DIR path is not a directory, skipping: " + unresolvedPath;
+            AppendHotkeyDebugLog(line);
+            outline += FormatLocalTimestampPrefix() + line + L"\n";
+        }
+        if (!outline.empty()) {
+            AppendUtf8TextFile(GetScanDirectoryNoticePath(), outline);
+        }
+        if (cleared) {
+            AppendHotkeyDebugLog(L"Every DIR path resolves to a directory again.");
+            AppendUtf8TextFile(
+                GetScanDirectoryNoticePath(),
+                FormatLocalTimestampPrefix() + L"[cleared] every DIR path resolves again\n");
+        }
+        g_state.reportedUnresolvedScanDirectories = g_state.unresolvedScanDirectories;
     }
 }
 
