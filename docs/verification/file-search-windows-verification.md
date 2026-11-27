@@ -32,7 +32,11 @@ with `EVERYTHING_DLL` pointing at a non-existent file.
 | 6 | Ctrl+F | Everything's own window opens with the query already in its search box |
 | 7 | `/find <text>` | The search box is replaced by `<text>` and file rows appear |
 | 7a | Enabling the feature needs no reload: restart DoRun with `FILE_SEARCH_ENABLED: true`, then open the launcher and type `/` | The builtin list already contains the `/find` row (a cold start parses `FILE_SEARCH_*` before the item list is built) |
-| 7b | Same cold start, `/find DoRun` + Enter | The box becomes `DoRun`, file rows appear, nothing silently does nothing |
+| 7b | Same cold start, `/find DoRun` + Enter | The box stays at `/find DoRun`, the list holds file hits only (no command rows), and Enter opens the selected hit |
+| 7c | Type `/find ` and then `ext:md dorun` | Only file rows, no command matches, and the results equal what Everything itself returns for `ext:md dorun` |
+| 7d | Backspace from `/find x` back to `/find` and further to `/fin` | Leaving the mode restores the normal merged list; the `/find` builtin row is reachable again |
+| 7e | Enter on the `/find` row | The box becomes `/find ` with the caret after the space, and the list is empty with the "Type to search files" status |
+| 7f | `/find x` with `FILE_SEARCH_ENABLED: false` | The status line says the feature needs enabling; no command rows either |
 | 8 | Everything query syntax | `ext:md dorun`, `regex:^DoRun.*\.(h|cpp)$` and `!\.git` behave exactly as in Everything |
 | 9 | `FILE_SEARCH_QUERY_SUFFIX: '!\Temp'` then query | `\Temp` results are excluded from DoRun's list |
 | 10 | `FILE_SEARCH_MAX_RESULTS: 20` | At most 20 file rows, even when Everything finds more |

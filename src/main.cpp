@@ -281,6 +281,7 @@ struct SearchQueryState {
     std::vector<std::wstring> normalizedTokens;
     std::vector<size_t> matchedItemIndices;
     bool builtinQuery = false;
+    bool findMode = false;
     bool valid = false;
 };
 
@@ -725,7 +726,7 @@ void ReplaceAllOccurrences(std::wstring& text, std::wstring_view needle, const s
 void RefreshScannedPathSet();
 bool FileHitDuplicatesLauncherItem(const std::wstring& fullPath);
 std::optional<size_t> GetSelectedFileResultIndex();
-void AppendFileSearchRows(size_t availableSlots);
+void AppendFileSearchRows(size_t availableSlots, bool skipLauncherDuplicates);
 RECT ClipboardStarRectForRow(const RECT& row);
 void SortClipboardEntries();
 void ToggleClipboardEntryStar(size_t index);
@@ -9205,6 +9206,49 @@ struct ParsedLauncherQuery {
     std::optional<int> showCommand;
 };
 
+// The explicit file-search mode entered by `/find`. While it is active the list
+// only shows Everything hits: no command matches, no builtin rows, so `ext:`
+// and `!` can be typed without the launcher's own index getting in the way.
+// The mode is derived from the query text itself (a leading "/find"), so it
+// survives every rebuild and needs no separate state to be kept in sync.
+constexpr wchar_t kFindQueryPrefix[] = L"/find";
+
+// Splits a launcher query into its find-mode flag and the text Everything gets.
+// The mode needs the separator the builtin row appends ("Enter on /find" writes
+// "/find "), so a bare "/find" stays a slash query and the builtin row remains
+// reachable; "/finder" never matches. The text after the prefix is what
+// Everything searches, untouched, so `ext:` and `!` arrive as typed.
+struct FindModeQuery {
+    bool active = false;
+    std::wstring text;
+};
+
+FindModeQuery ParseFindModeQuery(std::wstring_view query) {
+    FindModeQuery parsed;
+    constexpr size_t kPrefixLength = std::size(kFindQueryPrefix) - 1;
+    if (query.size() < kPrefixLength) {
+        return parsed;
+    }
+    for (size_t index = 0; index < kPrefixLength; ++index) {
+        if (towlower(query[index]) != towlower(kFindQueryPrefix[index])) {
+            return parsed;
+        }
+    }
+    if (query.size() <= kPrefixLength) {
+        // A bare "/find" stays a slash command: the builtin row is what Enter uses
+        // to put "/find " into the box, and that trailing separator is what starts
+        // the mode. Deleting it again leaves the mode.
+        return parsed;
+    }
+    const wchar_t separator = query[kPrefixLength];
+    if (separator != L' ' && separator != L'\t') {
+        return parsed;
+    }
+    parsed.text = Trim(query.substr(kPrefixLength));
+    parsed.active = true;
+    return parsed;
+}
+
 // A leading '!' forces the launched item to show its console window for this
 // launch only. The marker is stripped before matching so it does not change the
 // effective query used for search, ranking, history, or trailing arguments.
@@ -9542,7 +9586,15 @@ bool HandleOpenInEverythingHotkeyKeyDown(WPARAM vkCode, LPARAM keyData) {
     if (query.empty()) {
         return true;
     }
-    OpenQueryInEverything(query);
+    // In find mode the box reads "/find <text>"; Everything must get just <text>,
+    // otherwise the prefix becomes part of its search and nothing matches. The
+    // raw text is used so a trailing separator still counts as find mode.
+    const FindModeQuery findQuery = ParseFindModeQuery(GetControlText(g_state.searchEdit));
+    const std::wstring everythingQuery = findQuery.active ? findQuery.text : query;
+    if (everythingQuery.empty()) {
+        return true;
+    }
+    OpenQueryInEverything(everythingQuery);
     return true;
 }
 
@@ -9566,7 +9618,7 @@ std::optional<size_t> GetSelectedFileResultIndex() {
     return hitIndex;
 }
 
-void AppendFileSearchRows(size_t availableSlots) {
+void AppendFileSearchRows(size_t availableSlots, bool skipLauncherDuplicates) {
     if (availableSlots == 0 || g_state.fileResults.empty()) {
         return;
     }
@@ -9574,9 +9626,10 @@ void AppendFileSearchRows(size_t availableSlots) {
     for (size_t index = 0; index < g_state.fileResults.size() && added < availableSlots; ++index) {
         const dorun::EverythingHit& hit = g_state.fileResults[index];
         const std::wstring fullPath = dorun::EverythingClient::JoinPath(hit);
-        // A .exe/.lnk that the DIR scan already indexed keeps its launcher
-        // entry (with history ranking) instead of getting a second row here.
-        if (!hit.isFolder && FileHitDuplicatesLauncherItem(fullPath)) {
+        // In the merged list a .exe/.lnk that the DIR scan already indexed keeps
+        // its launcher entry (with history ranking) instead of getting a second
+        // row here. Find mode renders only file hits, so nothing would be left.
+        if (skipLauncherDuplicates && !hit.isFolder && FileHitDuplicatesLauncherItem(fullPath)) {
             continue;
         }
         const std::wstring& rowName = hit.fileName.empty() ? fullPath : hit.fileName;
@@ -9594,19 +9647,40 @@ void AppendFileSearchRows(size_t availableSlots) {
 }
 
 void RebuildResultList() {
-    const ParsedLauncherQuery parsedQuery = ParseLauncherQuery(GetControlText(g_state.searchEdit));
+    // The find prefix is read from the untrimmed box text: "/find" plus the
+    // trailing separator the builtin row writes must still count as find mode,
+    // and ParseLauncherQuery() would trim that separator away.
+    const std::wstring rawQuery = GetControlText(g_state.searchEdit);
+    const ParsedLauncherQuery parsedQuery = ParseLauncherQuery(rawQuery);
     const std::wstring query = parsedQuery.text;
-    const bool builtinQuery = !query.empty() && query.front() == L'/';
+    const FindModeQuery findQuery = ParseFindModeQuery(rawQuery);
+    const bool findMode = findQuery.active;
+    // A slash query is a builtin lookup, but "/find ..." is a query for something
+    // else: the file-search mode owns the whole list while it is active.
+    const bool builtinQuery = !findMode && !query.empty() && query.front() == L'/';
     const std::wstring normalizedQuery = Lowercase(query);
     std::vector<std::wstring> normalizedTokens = SplitQueryTokens(normalizedQuery);
 
     // File search: fill g_state.fileResults for the current query before the
-    // list is rebuilt. Nothing is queried for slash commands (those have their
-    // own namespace), and the cached result is reused while the query is
-    // unchanged (arrow keys and re-renders must not re-run the IPC round trip).
-    const bool wantsFileSearch = g_state.fileSearchConfig.enabled && !builtinQuery;
+    // list is rebuilt. In find mode the launcher's own index stays out of it, and
+    // Everything receives the text after the prefix so `ext:` and `!` arrive
+    // untouched. Nothing is queried for other slash commands (they have their own
+    // namespace), and the cached result is reused while the query is unchanged
+    // (arrow keys and re-renders must not re-run the IPC round trip).
+    const bool wantsFileSearch = g_state.fileSearchConfig.enabled && (findMode || !builtinQuery);
     if (wantsFileSearch) {
-        RefreshFileSearchResults(query);
+        RefreshFileSearchResults(findMode ? findQuery.text : query);
+        if (findMode && g_state.fileSearchStatus.empty() && findQuery.text.size() < kMinFileQueryLength) {
+            // An empty list otherwise reads as "nothing found" instead of "type more".
+            g_state.fileSearchStatus = findQuery.text.empty()
+                ? L"Type to search files with Everything."
+                : L"File search: type at least two characters.";
+        }
+    } else if (findMode) {
+        // The mode was typed but the feature is off: say so instead of showing a
+        // list that matches nothing because "/find ..." is not a command name.
+        ResetFileSearchResults();
+        g_state.fileSearchStatus = L"/find needs FILE_SEARCH_ENABLED: true in DoRun.yaml.";
     } else if (builtinQuery) {
         // Slash commands have their own namespace: no file rows, and a stale
         // "Everything is not running" status must not cover their preview.
@@ -9626,13 +9700,19 @@ void RebuildResultList() {
     std::vector<RankedResult> rankedResults;
     rankedResults.reserve(g_state.items.size());
     std::vector<size_t> candidateIndices;
+    // Find mode has no command candidates at all: the loop below then keeps its
+    // early exit and the entire launcher index stays out of the list.
     const bool canReuseLastMatches =
+        !findMode &&
         g_state.lastSearch.valid &&
+        !g_state.lastSearch.findMode &&
         g_state.lastSearch.builtinQuery == builtinQuery &&
         !g_state.lastSearch.normalizedQuery.empty() &&
         normalizedQuery.starts_with(g_state.lastSearch.normalizedQuery);
 
-    if (canReuseLastMatches) {
+    if (findMode) {
+        candidateIndices.clear();
+    } else if (canReuseLastMatches) {
         candidateIndices = g_state.lastSearch.matchedItemIndices;
     } else {
         candidateIndices.reserve(g_state.items.size());
@@ -9706,9 +9786,13 @@ void RebuildResultList() {
     }
 
     // Everything hits go below the command matches, never into the ranking: the
-    // launcher list is one list but the two sources keep their own order.
+    // launcher list is one list but the two sources keep their own order. Find
+    // mode shows them alone, so nothing caps them at the merged list's size and
+    // a file the DIR scan also knows keeps its row instead of being dropped.
     if (wantsFileSearch) {
-        AppendFileSearchRows(kMaxDisplayedResults);
+        AppendFileSearchRows(
+            findMode ? g_state.fileResults.size() : kMaxDisplayedResults,
+            !findMode);
     }
 
     if (SendMessageW(g_state.resultList, LB_GETCOUNT, 0, 0) > 0) {
@@ -9722,6 +9806,7 @@ void RebuildResultList() {
     g_state.lastSearch.normalizedTokens = std::move(normalizedTokens);
     g_state.lastSearch.matchedItemIndices = std::move(matchedItemIndices);
     g_state.lastSearch.builtinQuery = builtinQuery;
+    g_state.lastSearch.findMode = findMode;
     g_state.lastSearch.valid = true;
     UpdateSelectedItemDescription();
 }
@@ -9932,10 +10017,18 @@ bool LaunchConfiguredItem(const LaunchItem& item, bool hideLauncherOnSuccess, st
             ShowClipboardHistory();
             return true;
         } else if (command == L"builtin:find") {
-            // Enter on the /find row: clear the box so the next keystrokes are
-            // the file query, instead of leaving "/find" in the search text.
-            SetWindowTextW(g_state.searchEdit, L"");
-            ShowCopyFeedback(L"Type to search files with Everything.");
+            // Enter on the /find row starts the file-search mode: the prefix stays
+            // in the box (that is what keeps command matches out of the list) and
+            // the caret is left behind it so the next keystroke is the query.
+            const std::wstring findPrefix = std::wstring(kFindQueryPrefix) + L" ";
+            SetWindowTextW(g_state.searchEdit, findPrefix.c_str());
+            SendMessageW(
+                g_state.searchEdit,
+                EM_SETSEL,
+                static_cast<WPARAM>(findPrefix.size()),
+                static_cast<LPARAM>(findPrefix.size()));
+            KillTimer(g_state.launcherWindow, kSearchDebounceTimerId);
+            RequestResultListRebuild();
             return true;
         }
 
@@ -10001,15 +10094,12 @@ bool LaunchBuiltinQueryCommand(std::wstring_view query) {
             ShowCopyFeedback(L"/find needs FILE_SEARCH_ENABLED: true in DoRun.yaml.");
             return true;
         }
-        // Rewrite the search box so the rebuild picks the argument up as a
-        // normal query; the launcher is already open, so nothing is hidden.
-        if (!arguments.empty() && g_state.searchEdit != nullptr) {
-            SetWindowTextW(g_state.searchEdit, arguments.c_str());
-            SendMessageW(g_state.searchEdit, EM_SETSEL, static_cast<WPARAM>(arguments.size()), static_cast<LPARAM>(arguments.size()));
-            KillTimer(g_state.launcherWindow, kSearchDebounceTimerId);
-            RequestResultListRebuild();
-        }
-        return true;
+        // "/find" and "/find <text>" are both queries, not commands: fall through
+        // to the normal launch path so the builtin "/find" row starts the mode and
+        // "/find <text>" opens the selected file hit. The prefix only stays in the
+        // box when it is already being used as a mode, which is exactly what keeps
+        // command matches out of the list.
+        return false;
     }
 
     if (commandName == L"view") {

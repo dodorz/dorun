@@ -310,15 +310,21 @@ Keys in the launcher:
 | Enter | Open the selected file (with `VARS.VIEWER` when configured) |
 | Ctrl+Enter | `FILE_SEARCH_REVEAL_COMMAND` for the selected file |
 | Ctrl+F | Open Everything's own window with the current query |
-| `/find <text>` | Put `<text>` into the search box (Enter on the `/find` row clears it) |
+| `/find <text>` | File-search-only mode: while the box starts with `/find`, the list is nothing but Everything hits (no command matches), and the text after the prefix is what Everything searches. Enter opens the selected file hit. Backspace out of the prefix leaves the mode. |
+| `/find` | Enter on the `/find` row puts `/find ` into the box and leaves the caret behind it, so the next keystroke is the query |
 | Copy hotkey (`COPY_COMMAND_HOTKEY`) | Copy the file's full path when a file row is selected |
 
 Notes:
 
 - Queries shorter than two characters are not sent; they would match nearly
   everything.
+- Typing normally still merges the two sources: command matches come first and
+  Everything hits follow below them. `/find ` is the way to see files alone -
+  useful for `ext:`, `regex:` and `!` queries, which the command matcher would
+  otherwise match by its own rules.
 - Files that the `DIR` scan already indexes (`.exe` / `.lnk`) keep their launcher
-  entry instead of showing up twice.
+  entry instead of showing up twice - except in `/find ` mode, where Everything
+  hits are the only content and nothing is filtered out.
 - `Everything64.dll` is not part of Everything's installer; take it from
   `Everything-SDK.zip` on voidtools.com (MIT), or install the
   `everything-sdk` Scoop package, which puts it where DoRun probes.
