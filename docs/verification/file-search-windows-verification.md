@@ -16,7 +16,8 @@ with `EVERYTHING_DLL` pointing at a non-existent file.
   DoRun's own `everything\` folder, or `EVERYTHING_DLL` pointing at it.
 - DoRun and Everything at the same privilege level (both unelevated or both
   elevated).
-- `FILE_SEARCH_ENABLED: true` in `DoRun.yaml`, then `/reload`.
+- `FILE_SEARCH_ENABLED: true` in `DoRun.yaml`. A fresh DoRun process picks it
+  up on its own; `/reload` is only needed for an already running one.
 
 ## Results
 
@@ -30,6 +31,8 @@ with `EVERYTHING_DLL` pointing at a non-existent file.
 | 5 | Ctrl+Enter on a file row | `FILE_SEARCH_REVEAL_COMMAND` runs; the file is selected in Explorer (or in Total Commander when configured) |
 | 6 | Ctrl+F | Everything's own window opens with the query already in its search box |
 | 7 | `/find <text>` | The search box is replaced by `<text>` and file rows appear |
+| 7a | Enabling the feature needs no reload: restart DoRun with `FILE_SEARCH_ENABLED: true`, then open the launcher and type `/` | The builtin list already contains the `/find` row (a cold start parses `FILE_SEARCH_*` before the item list is built) |
+| 7b | Same cold start, `/find DoRun` + Enter | The box becomes `DoRun`, file rows appear, nothing silently does nothing |
 | 8 | Everything query syntax | `ext:md dorun`, `regex:^DoRun.*\.(h|cpp)$` and `!\.git` behave exactly as in Everything |
 | 9 | `FILE_SEARCH_QUERY_SUFFIX: '!\Temp'` then query | `\Temp` results are excluded from DoRun's list |
 | 10 | `FILE_SEARCH_MAX_RESULTS: 20` | At most 20 file rows, even when Everything finds more |

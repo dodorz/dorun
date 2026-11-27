@@ -11984,6 +11984,13 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int) {
     LoadManagedHotkeys();
     LoadCopyCommandHotkeyConfig();
     LoadClipboardConfig();
+    // ReloadAllConfiguration parses this, but the cold-start path did not, so
+    // FILE_SEARCH_ENABLED stayed false until the first reload: /find was missing
+    // from the builtin list (LoadBuiltinCommandItems skips it while disabled) and
+    // "/find <text>" became a plain slash query, which skips file search
+    // entirely - the launcher matched nothing and Enter did nothing. Parse it
+    // here, before the first RequestLauncherDataRefresh builds the item list.
+    LoadFileSearchConfig();
     LoadConfigReloadConfig();
     LoadDialogFollowConfig();
     RefreshMonitoredConfigFiles();
