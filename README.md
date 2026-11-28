@@ -310,7 +310,7 @@ Keys in the launcher:
 | Enter | Open the selected file (with `VARS.VIEWER` when configured) |
 | Ctrl+Enter | `FILE_SEARCH_REVEAL_COMMAND` for the selected file |
 | Ctrl+F | Open Everything's own window with the current query |
-| `/find <text>` | File-search-only mode: while the box starts with `/find`, the list is nothing but Everything hits (no command matches), and the text after the prefix is what Everything searches. Enter opens the selected file hit. Backspace out of the prefix leaves the mode. |
+| `/find <text>` | File-search-only mode: while the box starts with `/find`, the list is nothing but Everything hits (no command matches), and the text after the prefix is what Everything searches. Enter opens the selected file hit. Esc leaves the mode (keeping the text after the prefix as a normal query), and so does backspacing out of the prefix. Closing the launcher ends the mode, so the next session starts from the normal list. |
 | `/find` | Enter on the `/find` row puts `/find ` into the box and leaves the caret behind it, so the next keystroke is the query |
 | Copy hotkey (`COPY_COMMAND_HOTKEY`) | Copy the file's full path when a file row is selected |
 

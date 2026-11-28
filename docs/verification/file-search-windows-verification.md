@@ -35,6 +35,8 @@ with `EVERYTHING_DLL` pointing at a non-existent file.
 | 7b | Same cold start, `/find DoRun` + Enter | The box stays at `/find DoRun`, the list holds file hits only (no command rows), and Enter opens the selected hit |
 | 7c | Type `/find ` and then `ext:md dorun` | Only file rows, no command matches, and the results equal what Everything itself returns for `ext:md dorun` |
 | 7d | Backspace from `/find x` back to `/find` and further to `/fin` | Leaving the mode restores the normal merged list; the `/find` builtin row is reachable again |
+| 7g | `/find DoRun`, then Esc | The box becomes `DoRun` and the merged list (command rows included) is back; a second Esc closes the launcher |
+| 7h | `/find DoRun`, then close the launcher (Esc twice or focus loss) and reopen it | The box is empty and the merged list is back: the find mode does not outlive the launcher session |
 | 7e | Enter on the `/find` row | The box becomes `/find ` with the caret after the space, and the list is empty with the "Type to search files" status |
 | 7f | `/find x` with `FILE_SEARCH_ENABLED: false` | The status line says the feature needs enabling; no command rows either |
 | 8 | Everything query syntax | `ext:md dorun`, `regex:^DoRun.*\.(h|cpp)$` and `!\.git` behave exactly as in Everything |

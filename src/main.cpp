@@ -725,6 +725,9 @@ std::optional<size_t> ClipboardEntryIndexToRow(size_t entryIndex);
 std::wstring BuildClipboardSearchHaystack(const ClipboardEntry& entry);
 std::optional<size_t> GetSelectedClipboardEntryIndex();
 std::wstring GetControlText(HWND window);
+// True when the search box text selects the file-search-only ("/find ") mode.
+// Declared here so HideLauncher can leave the mode; defined next to the parser.
+bool IsLauncherQueryInFindMode(std::wstring_view query);
 std::wstring FormatFileSize(unsigned long long bytes);
 std::wstring FormatFileModified(const FILETIME& utc);
 void ReplaceAllOccurrences(std::wstring& text, std::wstring_view needle, const std::wstring& value);
@@ -2690,6 +2693,16 @@ void LayoutLauncher() {
 void HideLauncher() {
     if (g_state.launcherWindow != nullptr) {
         KillTimer(g_state.launcherWindow, kVisibilityTimerId);
+        KillTimer(g_state.launcherWindow, kSearchDebounceTimerId);
+    }
+    // Find mode is a one-shot mode, and its state is the "/find " prefix in the
+    // search box. Left alone it survives closing the launcher, so the next
+    // session would silently keep showing file rows only while the user types a
+    // command. Dropping the prefix here (and the text with it, so the reopening
+    // starts from the normal list) keeps the mode tied to one launcher session.
+    if (g_state.searchEdit != nullptr &&
+        IsLauncherQueryInFindMode(GetControlText(g_state.searchEdit))) {
+        SetWindowTextW(g_state.searchEdit, L"");
         KillTimer(g_state.launcherWindow, kSearchDebounceTimerId);
     }
     ClearCopyFeedback(false);
@@ -9308,6 +9321,12 @@ FindModeQuery ParseFindModeQuery(std::wstring_view query) {
     return parsed;
 }
 
+// Used by the launcher to leave the mode when it closes: the prefix lives in the
+// search box, so without this the next session would still be in file-only mode.
+bool IsLauncherQueryInFindMode(std::wstring_view query) {
+    return ParseFindModeQuery(query).active;
+}
+
 // A leading '!' forces the launched item to show its console window for this
 // launch only. The marker is stripped before matching so it does not change the
 // effective query used for search, ranking, history, or trailing arguments.
@@ -9727,7 +9746,14 @@ void RebuildResultList() {
     // namespace), and the cached result is reused while the query is unchanged
     // (arrow keys and re-renders must not re-run the IPC round trip).
     const bool wantsFileSearch = g_state.fileSearchConfig.enabled && (findMode || !builtinQuery);
-    if (wantsFileSearch) {
+    if (!g_state.fileSearchConfig.enabled) {
+        // Nothing was queried, so the list must not explain a status from an
+        // earlier query either: ResetFileSearchResults clears both.
+        ResetFileSearchResults();
+        if (findMode) {
+            g_state.fileSearchStatus = L"/find needs FILE_SEARCH_ENABLED: true in DoRun.yaml.";
+        }
+    } else if (wantsFileSearch) {
         RefreshFileSearchResults(findMode ? findQuery.text : query);
         if (findMode && g_state.fileSearchStatus.empty() && findQuery.text.size() < kMinFileQueryLength) {
             // An empty list otherwise reads as "nothing found" instead of "type more".
@@ -9735,11 +9761,6 @@ void RebuildResultList() {
                 ? L"Type to search files with Everything."
                 : L"File search: type at least two characters.";
         }
-    } else if (findMode) {
-        // The mode was typed but the feature is off: say so instead of showing a
-        // list that matches nothing because "/find ..." is not a command name.
-        ResetFileSearchResults();
-        g_state.fileSearchStatus = L"/find needs FILE_SEARCH_ENABLED: true in DoRun.yaml.";
     } else if (builtinQuery) {
         // Slash commands have their own namespace: no file rows, and a stale
         // "Everything is not running" status must not cover their preview.
@@ -10912,6 +10933,22 @@ LRESULT CALLBACK SearchEditProc(HWND window, UINT message, WPARAM wParam, LPARAM
             return 0;
         }
         if (wParam == VK_ESCAPE) {
+            // In find mode Esc first leaves the mode and keeps what was typed after
+            // the prefix as a normal query, so a user who meant to search a command
+            // is back in the merged list with one keystroke. A second Esc closes.
+            const std::wstring boxText = GetControlText(g_state.searchEdit);
+            const FindModeQuery findQuery = ParseFindModeQuery(boxText);
+            if (findQuery.active) {
+                SetWindowTextW(g_state.searchEdit, findQuery.text.c_str());
+                SendMessageW(
+                    g_state.searchEdit,
+                    EM_SETSEL,
+                    static_cast<WPARAM>(findQuery.text.size()),
+                    static_cast<LPARAM>(findQuery.text.size()));
+                KillTimer(g_state.launcherWindow, kSearchDebounceTimerId);
+                RequestResultListRebuild();
+                return 0;
+            }
             HideLauncher();
             return 0;
         }
