@@ -458,10 +458,6 @@ struct AppState {
     // running out of retries means "it never came up" instead of "still loading".
     bool fileSearchRetryAfterAutoStart = false;
     bool fileSearchDllFailureLogged = false;
-    // Lowered full paths of the DIR-scanned launcher items, so Everything hits
-    // that duplicate an existing command entry can be skipped (see
-    // FileHitDuplicatesLauncherItem). Rebuilt on every config reload.
-    std::unordered_set<std::wstring> scannedPathSet;
     std::vector<CronTask> cronTasks;
     std::vector<ManagedHotkey> managedHotkeys;
     std::vector<HotkeyRegistrationFailure> hotkeyRegistrationFailures;
@@ -731,10 +727,8 @@ bool IsLauncherQueryInFindMode(std::wstring_view query);
 std::wstring FormatFileSize(unsigned long long bytes);
 std::wstring FormatFileModified(const FILETIME& utc);
 void ReplaceAllOccurrences(std::wstring& text, std::wstring_view needle, const std::wstring& value);
-void RefreshScannedPathSet();
-bool FileHitDuplicatesLauncherItem(const std::wstring& fullPath);
+void AppendFileSearchRows(size_t availableSlots);
 std::optional<size_t> GetSelectedFileResultIndex();
-void AppendFileSearchRows(size_t availableSlots, bool skipLauncherDuplicates);
 RECT ClipboardStarRectForRow(const RECT& row);
 void SortClipboardEntries();
 void ToggleClipboardEntryStar(size_t index);
@@ -8879,28 +8873,6 @@ void AppendFilesystemItemWithDedup(
     target.push_back(std::move(item));
 }
 
-// A file hit duplicates a launcher item when Everything returns the same path
-// (the DIR scan already indexes .exe/.lnk files). Those are skipped so the
-// command entry keeps its history ranking instead of being shadowed by a
-// history-less twin. The lowered path set is rebuilt on every config reload
-// (RefreshScannedPathSet), not per keystroke.
-bool FileHitDuplicatesLauncherItem(const std::wstring& fullPath) {
-    if (g_state.scannedPathSet.empty()) {
-        return false;
-    }
-    return g_state.scannedPathSet.find(Lowercase(fullPath)) != g_state.scannedPathSet.end();
-}
-
-void RefreshScannedPathSet() {
-    g_state.scannedPathSet.clear();
-    g_state.scannedPathSet.reserve(g_state.items.size());
-    for (const LaunchItem& item : g_state.items) {
-        if (item.sourceKind == ItemSourceKind::ScannedFile && !item.commandLine.empty()) {
-            g_state.scannedPathSet.insert(Lowercase(item.commandLine));
-        }
-    }
-}
-
 bool SaveFilesystemCache(const std::vector<LaunchItem>& scannedItems) {
     std::wstring content = BuildScanDirectorySignature();
     content += L"\n";
@@ -9104,9 +9076,6 @@ bool ReloadItems(bool allowFilesystemCache) {
     LoadCronTasks();
     const bool loadedFilesystemCache = LoadFilesystemItems(allowFilesystemCache);
     LoadBuiltinCommandItems();
-    // The DIR-scanned set changes with the item list, so the file-search dedup
-    // index is rebuilt here (not on every keystroke).
-    RefreshScannedPathSet();
     return loadedFilesystemCache;
 }
 
@@ -9696,7 +9665,7 @@ std::optional<size_t> GetSelectedFileResultIndex() {
     return hitIndex;
 }
 
-void AppendFileSearchRows(size_t availableSlots, bool skipLauncherDuplicates) {
+void AppendFileSearchRows(size_t availableSlots) {
     if (availableSlots == 0 || g_state.fileResults.empty()) {
         return;
     }
@@ -9704,12 +9673,6 @@ void AppendFileSearchRows(size_t availableSlots, bool skipLauncherDuplicates) {
     for (size_t index = 0; index < g_state.fileResults.size() && added < availableSlots; ++index) {
         const dorun::EverythingHit& hit = g_state.fileResults[index];
         const std::wstring fullPath = dorun::EverythingClient::JoinPath(hit);
-        // In the merged list a .exe/.lnk that the DIR scan already indexed keeps
-        // its launcher entry (with history ranking) instead of getting a second
-        // row here. Find mode renders only file hits, so nothing would be left.
-        if (skipLauncherDuplicates && !hit.isFolder && FileHitDuplicatesLauncherItem(fullPath)) {
-            continue;
-        }
         const std::wstring& rowName = hit.fileName.empty() ? fullPath : hit.fileName;
         const LRESULT inserted = SendMessageW(
             g_state.resultList, LB_ADDSTRING, 0, reinterpret_cast<LPARAM>(rowName.c_str()));
@@ -9740,12 +9703,13 @@ void RebuildResultList() {
     std::vector<std::wstring> normalizedTokens = SplitQueryTokens(normalizedQuery);
 
     // File search: fill g_state.fileResults for the current query before the
-    // list is rebuilt. In find mode the launcher's own index stays out of it, and
-    // Everything receives the text after the prefix so `ext:` and `!` arrive
-    // untouched. Nothing is queried for other slash commands (they have their own
-    // namespace), and the cached result is reused while the query is unchanged
-    // (arrow keys and re-renders must not re-run the IPC round trip).
-    const bool wantsFileSearch = g_state.fileSearchConfig.enabled && (findMode || !builtinQuery);
+    // list is rebuilt. Only find mode queries Everything - normal typing stays
+    // a pure launcher search, so the result list is never mixed from two
+    // sources and a file query can never slow down command matching. Everything
+    // receives the text after the prefix, untouched, so `ext:` and `!` arrive as
+    // typed. The cached reply is reused while the query is unchanged (arrow keys
+    // and re-renders must not re-run the IPC round trip).
+    const bool wantsFileSearch = g_state.fileSearchConfig.enabled && findMode;
     if (!g_state.fileSearchConfig.enabled) {
         // Nothing was queried, so the list must not explain a status from an
         // earlier query either: ResetFileSearchResults clears both.
@@ -9754,16 +9718,17 @@ void RebuildResultList() {
             g_state.fileSearchStatus = L"/find needs FILE_SEARCH_ENABLED: true in DoRun.yaml.";
         }
     } else if (wantsFileSearch) {
-        RefreshFileSearchResults(findMode ? findQuery.text : query);
-        if (findMode && g_state.fileSearchStatus.empty() && findQuery.text.size() < kMinFileQueryLength) {
+        RefreshFileSearchResults(findQuery.text);
+        if (g_state.fileSearchStatus.empty() && findQuery.text.size() < kMinFileQueryLength) {
             // An empty list otherwise reads as "nothing found" instead of "type more".
             g_state.fileSearchStatus = findQuery.text.empty()
                 ? L"Type to search files with Everything."
                 : L"File search: type at least two characters.";
         }
-    } else if (builtinQuery) {
-        // Slash commands have their own namespace: no file rows, and a stale
-        // "Everything is not running" status must not cover their preview.
+    } else {
+        // Normal typing and other slash commands are launcher-only: drop the
+        // previous find-mode reply (and its status) so no file row and no stale
+        // "Everything is not running" line leaks into their list.
         ResetFileSearchResults();
     }
 
@@ -9865,14 +9830,10 @@ void RebuildResultList() {
         }
     }
 
-    // Everything hits go below the command matches, never into the ranking: the
-    // launcher list is one list but the two sources keep their own order. Find
-    // mode shows them alone, so nothing caps them at the merged list's size and
-    // a file the DIR scan also knows keeps its row instead of being dropped.
+    // Everything hits are the whole list in find mode, so nothing caps them at
+    // the merged list's size.
     if (wantsFileSearch) {
-        AppendFileSearchRows(
-            findMode ? g_state.fileResults.size() : kMaxDisplayedResults,
-            !findMode);
+        AppendFileSearchRows(g_state.fileResults.size());
     }
 
     if (SendMessageW(g_state.resultList, LB_GETCOUNT, 0, 0) > 0) {

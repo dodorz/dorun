@@ -263,8 +263,13 @@ enough; no search window is required) plus `Everything64.dll` from the
 Everything SDK. Everything's own index is reused, so DoRun adds no index of its
 own and about 0.1 MB of RAM.
 
-Results appear in the launcher list under the command matches, without joining
-the usage ranking: opening a file does not change `launch_history`.
+Searching the disk is an explicit mode, not something that happens while typing a
+command: enter `/find` and the launcher asks Everything. Normal typing never
+queries Everything, so the result list stays a pure launcher search and a file
+query cannot slow it down or push command matches around.
+
+In `/find` mode the list holds Everything hits only, and they carry no usage
+ranking: opening a file does not change `launch_history`.
 
 ```yaml
 # Off by default. While off, the DLL is never loaded.
@@ -306,25 +311,26 @@ Keys in the launcher:
 
 | Key | Action |
 |---|---|
-| typing | The query goes to Everything as-is, so `ext:`, `regex:`, `|` and `!` all work |
-| Enter | Open the selected file (with `VARS.VIEWER` when configured) |
+| typing | Launcher search only: no Everything query, so command matching is never mixed with file rows |
+| typing in `/find` mode | The text after the prefix goes to Everything as-is, so `ext:`, `regex:`, `|` and `!` all work |
+| Enter | Open the selected row: a file hit in `/find` mode (with `VARS.VIEWER` when configured), a launcher item otherwise |
 | Ctrl+Enter | `FILE_SEARCH_REVEAL_COMMAND` for the selected file |
-| Ctrl+F | Open Everything's own window with the current query |
+| Ctrl+F | Open Everything's own window with the current query (`/find` mode included: the prefix is stripped) |
 | `/find <text>` | File-search-only mode: while the box starts with `/find`, the list is nothing but Everything hits (no command matches), and the text after the prefix is what Everything searches. Enter opens the selected file hit. Esc leaves the mode (keeping the text after the prefix as a normal query), and so does backspacing out of the prefix. Closing the launcher ends the mode, so the next session starts from the normal list. |
-| `/find` | Enter on the `/find` row puts `/find ` into the box and leaves the caret behind it, so the next keystroke is the query |
+| `/find` | Enter on the `/find` row puts `/find ` into the box and leaves the caret behind it, so the next keystroke is the query. It is the only way into file search: plain typing stays a launcher search. |
 | Copy hotkey (`COPY_COMMAND_HOTKEY`) | Copy the file's full path when a file row is selected |
 
 Notes:
 
+- `/find` is the only entry point for file search, and the prefix stays in the
+  box while the mode is active, so `ext:`, `regex:`, `|` and `!` reach Everything
+  untouched. Plain typing never sends a query; `FILE_SEARCH_PRELOAD` and the
+  DLL are still lazy, so an unused feature costs nothing.
 - Queries shorter than two characters are not sent; they would match nearly
   everything.
-- Typing normally still merges the two sources: command matches come first and
-  Everything hits follow below them. `/find ` is the way to see files alone -
-  useful for `ext:`, `regex:` and `!` queries, which the command matcher would
-  otherwise match by its own rules.
-- Files that the `DIR` scan already indexes (`.exe` / `.lnk`) keep their launcher
-  entry instead of showing up twice - except in `/find ` mode, where Everything
-  hits are the only content and nothing is filtered out.
+- Everything hits are the only content of the `/find` list, so a `.exe` / `.lnk`
+  the `DIR` scan also indexes still shows up - it is just not deduplicated
+  against launcher entries, because there are none in that list.
 - `Everything64.dll` is not part of Everything's installer; take it from
   `Everything-SDK.zip` on voidtools.com (MIT), or install the
   `everything-sdk` Scoop package, which puts it where DoRun probes.
