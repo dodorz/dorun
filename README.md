@@ -14,6 +14,8 @@ Main capabilities:
 
 - Global launcher hotkey with fallback from `RegisterHotKey` to a keyboard hook when needed.
 - Indexed app search from configured directories.
+- Optional alias import from an [aliasc](https://github.com/dodorz/aliasc) source (`ALIASES`).
+- Optional import of the [scoopx](https://github.com/dodorz/scoopx) cache (`SCOOPX`): packages that were run with `scoopx` but never installed are searchable and launchable.
 - Custom commands from `Command.conf`.
 - Built-in slash commands such as `/reload`, `/kill`, `/config`, and `/cmdconfig`.
 - Optional launcher-scoped hotkey to copy the selected command line to the clipboard.
@@ -478,6 +480,8 @@ term_wrapper:"${TERMINAL}" ${CWD_FLAG} cmd /k "${CMD}"
 - `LAUNCHER_SEARCH_BG_COLOR`
 
 Color settings use `#RRGGBB` or `RRGGBB`.
+- `ALIASES` (with `FILE`, `COMPILER`, `SHORTCUT_MAP`, `SHOW_WINDOW`, `SHOW_DEFINITION`)
+- `SCOOPX` (with `BIN`, `DATA_DIR`, `ENABLED`, `REFRESH_MINUTES`, `LAUNCH_MODE`, `SHOW_WINDOW`, `SHOW_DESCRIPTION`)
 - `INDEX_RECURSIVE`
 - `INDEX_INCLUDE_PATHEXT`
 - `INDEX_EXTENSIONS`
@@ -498,6 +502,89 @@ Default indexed file types are `.exe` and `.lnk`, with optional `PATHEXT` suppor
 A `PATH` that does not resolve to a directory is skipped and reported in
 `%LOCALAPPDATA%\DoRun\scan-directories.log` (and in the hotkey debug log), so a
 typo is not mistaken for "the launcher stopped indexing that folder".
+
+### Scoopx cache (`SCOOPX`)
+
+[scoopx](https://github.com/dodorz/scoopx) runs Scoop packages without installing
+them and keeps each one in `%LOCALAPPDATA%\scoopx\cache`. The `SCOOPX` import
+brings what those cached packages can run into the launcher, so software that
+was run once with `scoopx` and never installed is still searchable.
+
+**It works without any configuration.** With no `SCOOPX` block at all, DoRun
+adopts the cache as soon as `%LOCALAPPDATA%\scoopx\cache` exists and a `scoopx`
+command is on `PATH` (`scoopx`, `scoopx.bat`, `scoopx.cmd` or `scoopx.exe`).
+Add the block only to change something - `ENABLED: 0` turns it off.
+
+```yaml
+SCOOPX:
+  # 0 turns the import off; it is on by default when a cache is present.
+  ENABLED: 1
+  # 'scoopx' through PATH, or a full path to scoopx.bat. A .cmd wrapper that
+  # forwards %* also works.
+  BIN: 'scoopx'
+  # Optional. Passed to scoopx as --data-dir, for a cache root elsewhere.
+  #DATA_DIR: 'D:\scoopx'
+  # Optional. Re-run the export every N minutes even when the cache did not
+  # change. Default 0: import once, then only when the cache changes (a run
+  # costs about two seconds, because scoopx has to start PowerShell).
+  #REFRESH_MINUTES: 10
+  # 'direct' (default) runs the cached executable with the package's own
+  # environment. 'scoopx' re-enters scoopx instead, which also covers shims
+  # and shell scripts, at the cost of a process and a console flash.
+  #LAUNCH_MODE: 'direct'
+  # SW_* constant for imported items (1 = SW_SHOWNORMAL, 0 = SW_HIDE).
+  #SHOW_WINDOW: 1
+  # Show the package description in the preview line (default 1).
+  #SHOW_DESCRIPTION: 1
+```
+
+Each cached package contributes one launcher item per runnable entry: manifest
+bins (`aria2c`, `7z`, `mpg123-strip`), manifest shortcuts (`7-Zip File Manager`)
+and shims. Helper packages scoopx installed for itself (`7zip`, `lessmsi`) and
+reused-dependency junctions are not listed as applications. When two entry points
+of one package share a label (a GUI shortcut and a console bin both called
+`fmedia`), the first keeps the label and the next is named after its executable
+(`fmedia-gui`).
+
+Typing after an item name passes the rest to the program, as with aliases:
+`aria2c --version`, `mpg123 -tv track.mp3`.
+
+DoRun asks scoopx for the whole inventory in one call:
+
+```
+scoopx cache export --json --compress
+```
+
+That command is read-only and offline - no install, no download, no lock - and
+is the only supported way to enumerate the cache: the directory layout needs
+scoopx's own heuristics, and a plain directory scan loses the environment a
+package expects. Paths come back absolute and already resolved, so launching is
+a direct `CreateProcessW` with the package's `env_set` values and `env_add_path`
+directories applied - no shell round trip, no console window.
+
+scoopx 1.11.0 or newer is required (`cache export` was added there). If the
+export fails - scoopx not on `PATH`, an older build, a broken cache - the
+launcher keeps the previous import, appends the reason to
+`%LOCALAPPDATA%\DoRun\scoopx-support\scoopx-diagnostics.log` and shows it once the
+next time the launcher opens. A failed export is not retried for a minute (or
+for `REFRESH_MINUTES` when that is set), so a broken scoopx cannot slow down
+every launch. The raw export and its stderr stay in that directory for
+inspection.
+
+The import runs on the UI thread, like the aliasc import, and costs about two
+seconds (mostly PowerShell startup) - once, when the cache changed. After that
+the cached item list is reused without starting scoopx at all.
+
+To check the contract without building DoRun:
+
+```
+powershell -NoProfile -ExecutionPolicy Bypass -File scripts\verify-scoopx-import.ps1
+```
+
+It runs `scoopx --version` and `scoopx cache export`, validates the document
+DoRun depends on (statuses, absolute paths, args, env), and prints the launcher
+rows that would be created, so a wrong label or a path pointing at another
+cache root is visible before the launcher is involved.
 
 ## `Command.conf`
 

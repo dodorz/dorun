@@ -211,6 +211,7 @@ enum class ItemSourceKind : int {
     CommandConf = 1,
     Synthetic = 2,
     AliasDsl = 3,
+    Scoopx = 4,
 };
 
 enum class RunningProcessPolicy {
@@ -232,6 +233,12 @@ struct LaunchItem {
     std::wstring description;
     std::wstring inlineBatchScript;
     std::wstring workingDirectory;
+    // Extra process environment for this item only (a scoopx package can need
+    // env_set values and a PATH entry of its own; applying them here keeps the
+    // launch a plain CreateProcessW instead of a shell round trip).
+    std::vector<std::pair<std::wstring, std::wstring>> environmentVariables;
+    // Directories prepended to PATH when the item launches.
+    std::vector<std::wstring> environmentPathPrefixes;
     std::wstring hostFilter;
     std::wstring normalizedName;
     std::wstring normalizedCommandLine;
@@ -309,6 +316,49 @@ struct AliasImportCache {
     std::wstring dependencySignature;
     std::vector<LaunchItem> items;
     bool valid = false;
+};
+
+// Optional Scoopx integration (SCOOPX in DoRun.yaml). scoopx keeps the packages
+// it ran in %LOCALAPPDATA%\scoopx\cache; this block imports what those cached
+// packages can run, so the launcher also searches software that is cached but
+// not installed.
+struct ScoopxConfig {
+    // False unless the SCOOPX block exists and ENABLED is not 0.
+    bool enabled = false;
+    // Command to invoke. 'scoopx' resolves through PATH; a full path to
+    // scoopx.bat also works.
+    std::wstring bin = L"scoopx";
+    // Optional --data-dir, for a cache root outside %LOCALAPPDATA%\scoopx.
+    std::wstring dataDirectory;
+    // How long an export stays usable before scoopx is asked again. 0 (the
+    // default) re-runs only when the cache itself changed; a re-run costs about
+    // two seconds, so a time-based refresh is opt-in.
+    int refreshMinutes = 0;
+    // 'direct' (default) runs the cached executable with the package's
+    // environment; 'scoopx' re-enters scoopx, which also covers shims and
+    // shell scripts but costs a process and a console window.
+    std::wstring launchMode = L"direct";
+    int showCommand = SW_SHOWNORMAL;
+    // Show the package description in the preview line.
+    bool showDescription = true;
+};
+
+struct ScoopxImportCache {
+    // Which scoopx, which data dir, and when the cache was last modified. A
+    // launch that changed nothing must not spawn scoopx again.
+    std::wstring dependencySignature;
+    std::vector<LaunchItem> items;
+    bool valid = false;
+    // Last successful export, used by REFRESH_MINUTES.
+    ULONGLONG lastRunTick = 0;
+    // Last attempted export (success or failure) and the signature it ran for.
+    // A failure is not retried until the backoff passes: otherwise every
+    // launcher open would block on a broken scoopx.
+    std::wstring lastAttemptSignature;
+    ULONGLONG lastAttemptTick = 0;
+    // The data root the last export reported. scoopx resolves SCOOPX_DATA itself,
+    // so this is the only reliable way to watch the right cache directory.
+    std::wstring resolvedDataRoot;
 };
 
 struct AppState {
@@ -440,6 +490,11 @@ struct AppState {
     ViewerConfig viewerConfig {};
     AliasSupportConfig aliasSupport {};
     AliasImportCache aliasImportCache {};
+    ScoopxConfig scoopxConfig {};
+    ScoopxImportCache scoopxImportCache {};
+    // scoopx import diagnostics reported to the user once, like the aliasc ones.
+    std::wstring reportedScoopxDiagnostics;
+    bool pendingScoopxNotice = false;
     std::unordered_map<std::wstring, std::wstring> commandVariables;
     std::unordered_map<std::wstring, LaunchItem> commandItemsByName;
     std::unordered_map<std::wstring, HistoryInfo> historyByKey;
@@ -788,6 +843,8 @@ void ShowHotkeyRegistrationFailures();
 void ReportAliasCompilerDiagnostics(const std::wstring& diagnostics);
 std::wstring CollectAliasCompilerDiagnostics();
 void ShowPendingAliasDiagnosticsNotice();
+void ShowPendingScoopxNotice();
+std::wstring GetScoopxCacheDirectory();
 void AppendUtf8TextFile(const std::wstring& path, std::wstring_view content);
 std::wstring FormatLocalTimestampPrefix();
 void ConfigureKeyboardHook();
@@ -802,7 +859,12 @@ bool LaunchProcessCommand(
     int showCommand,
     DWORD priorityClass,
     DWORD extraCreationFlags = 0,
-    HANDLE* launchedProcess = nullptr);
+    HANDLE* launchedProcess = nullptr,
+    // Per-item environment: a scoopx package can need env_set values and its own
+    // PATH entry, and applying them here keeps the launch a plain CreateProcessW
+    // instead of a shell round trip.
+    const std::vector<std::pair<std::wstring, std::wstring>>* environmentVariables = nullptr,
+    const std::vector<std::wstring>* environmentPathPrefixes = nullptr);
 
 std::wstring ExpandRuntimeVariables(std::wstring_view text, std::wstring_view cmd, std::wstring_view cwd);
 
@@ -1000,6 +1062,332 @@ bool SaveUtf8TextFile(const std::wstring& path, const std::wstring& content) {
     stream.imbue(std::locale(".UTF-8"));
     stream << content;
     return stream.good();
+}
+
+// Read a file written by the console (cmd.exe redirects stderr in the OEM code
+// page, so a UTF-8 read turns a localized error message into mojibake).
+std::wstring LoadOemTextFile(const std::wstring& path) {
+    std::ifstream stream(path, std::ios::binary);
+    if (!stream.is_open()) {
+        return L"";
+    }
+    const std::string bytes((std::istreambuf_iterator<char>(stream)), std::istreambuf_iterator<char>());
+    if (bytes.empty()) {
+        return L"";
+    }
+
+    const int wideLength = MultiByteToWideChar(
+        CP_OEMCP,
+        0,
+        bytes.data(),
+        static_cast<int>(bytes.size()),
+        nullptr,
+        0);
+    if (wideLength <= 0) {
+        return LoadUtf8TextFile(path);
+    }
+    std::wstring wide(static_cast<size_t>(wideLength), L'\0');
+    MultiByteToWideChar(
+        CP_OEMCP,
+        0,
+        bytes.data(),
+        static_cast<int>(bytes.size()),
+        wide.data(),
+        wideLength);
+    return wide;
+}
+
+// Minimal JSON reader for the one document DoRun consumes from another tool:
+// `scoopx cache export --json`. It covers the whole grammar (objects, arrays,
+// the full string escape set including surrogate pairs, numbers, booleans,
+// null) in the same recursive-descent style as the YAML helpers below; a JSON
+// dependency would be more code than the document shape justifies.
+struct JsonValue {
+    enum class Kind { Null, Boolean, Number, String, Array, Object };
+
+    Kind kind = Kind::Null;
+    bool boolean = false;
+    double number = 0.0;
+    std::wstring text;
+    std::vector<JsonValue> elements;
+    std::vector<std::pair<std::wstring, JsonValue>> members;
+
+    const JsonValue* Find(std::wstring_view key) const {
+        if (kind != Kind::Object) {
+            return nullptr;
+        }
+        for (const auto& member : members) {
+            if (member.first.size() == key.size() && _wcsnicmp(member.first.c_str(), key.data(), key.size()) == 0) {
+                return &member.second;
+            }
+        }
+        return nullptr;
+    }
+
+    std::wstring GetString(std::wstring_view key) const {
+        const JsonValue* value = Find(key);
+        return value != nullptr && value->kind == Kind::String ? value->text : std::wstring();
+    }
+
+    bool GetBool(std::wstring_view key, bool fallback) const {
+        const JsonValue* value = Find(key);
+        if (value == nullptr) {
+            return fallback;
+        }
+        if (value->kind == Kind::Boolean) {
+            return value->boolean;
+        }
+        if (value->kind == Kind::String) {
+            const std::wstring lowered = Lowercase(Trim(value->text));
+            return lowered == L"1" || lowered == L"true";
+        }
+        return fallback;
+    }
+
+    std::vector<std::wstring> GetStringArray(std::wstring_view key) const {
+        std::vector<std::wstring> values;
+        const JsonValue* value = Find(key);
+        if (value == nullptr || value->kind != Kind::Array) {
+            return values;
+        }
+        for (const JsonValue& element : value->elements) {
+            if (element.kind == Kind::String && !element.text.empty()) {
+                values.push_back(element.text);
+            }
+        }
+        return values;
+    }
+};
+
+void SkipJsonWhitespace(std::wstring_view text, size_t& position) {
+    while (position < text.size()) {
+        const wchar_t ch = text[position];
+        if (ch != L' ' && ch != L'\t' && ch != L'\r' && ch != L'\n') {
+            return;
+        }
+        ++position;
+    }
+}
+
+bool ParseJsonHex4(std::wstring_view text, size_t& position, unsigned& value) {
+    if (position + 4 > text.size()) {
+        return false;
+    }
+    unsigned result = 0;
+    for (size_t index = 0; index < 4; ++index) {
+        const wchar_t ch = text[position + index];
+        result <<= 4;
+        if (ch >= L'0' && ch <= L'9') {
+            result |= static_cast<unsigned>(ch - L'0');
+        } else if (ch >= L'a' && ch <= L'f') {
+            result |= static_cast<unsigned>(ch - L'a' + 10);
+        } else if (ch >= L'A' && ch <= L'F') {
+            result |= static_cast<unsigned>(ch - L'A' + 10);
+        } else {
+            return false;
+        }
+    }
+    position += 4;
+    value = result;
+    return true;
+}
+
+bool ParseJsonStringValue(std::wstring_view text, size_t& position, std::wstring& out) {
+    if (position >= text.size() || text[position] != L'"') {
+        return false;
+    }
+    ++position;
+    out.clear();
+    while (position < text.size()) {
+        const wchar_t ch = text[position++];
+        if (ch == L'"') {
+            return true;
+        }
+        if (ch != L'\\') {
+            out.push_back(ch);
+            continue;
+        }
+        if (position >= text.size()) {
+            return false;
+        }
+        const wchar_t escaped = text[position++];
+        switch (escaped) {
+        case L'"': out.push_back(L'"'); break;
+        case L'\\': out.push_back(L'\\'); break;
+        case L'/': out.push_back(L'/'); break;
+        case L'b': out.push_back(L'\b'); break;
+        case L'f': out.push_back(L'\f'); break;
+        case L'n': out.push_back(L'\n'); break;
+        case L'r': out.push_back(L'\r'); break;
+        case L't': out.push_back(L'\t'); break;
+        case L'u': {
+            unsigned codePoint = 0;
+            if (!ParseJsonHex4(text, position, codePoint)) {
+                return false;
+            }
+            // A surrogate pair is two \u escapes; a lone one is kept as-is so a
+            // broken producer cannot swallow the rest of the string.
+            if (codePoint >= 0xD800 && codePoint <= 0xDBFF && position + 6 <= text.size() &&
+                text[position] == L'\\' && text[position + 1] == L'u') {
+                size_t lookahead = position + 2;
+                unsigned low = 0;
+                if (ParseJsonHex4(text, lookahead, low) && low >= 0xDC00 && low <= 0xDFFF) {
+                    position = lookahead;
+                    codePoint = 0x10000 + ((codePoint - 0xD800) << 10) + (low - 0xDC00);
+                }
+            }
+            if (codePoint <= 0xFFFF) {
+                out.push_back(static_cast<wchar_t>(codePoint));
+            } else {
+                out.push_back(static_cast<wchar_t>(0xD800 + ((codePoint - 0x10000) >> 10)));
+                out.push_back(static_cast<wchar_t>(0xDC00 + ((codePoint - 0x10000) & 0x3FF)));
+            }
+            break;
+        }
+        default:
+            return false;
+        }
+    }
+    return false;
+}
+
+bool ParseJsonValue(std::wstring_view text, size_t& position, JsonValue& out, int depth = 0) {
+    constexpr int kMaxJsonDepth = 64;
+    if (depth > kMaxJsonDepth) {
+        return false;
+    }
+    SkipJsonWhitespace(text, position);
+    if (position >= text.size()) {
+        return false;
+    }
+
+    const wchar_t ch = text[position];
+    if (ch == L'{') {
+        ++position;
+        out.kind = JsonValue::Kind::Object;
+        SkipJsonWhitespace(text, position);
+        if (position < text.size() && text[position] == L'}') {
+            ++position;
+            return true;
+        }
+        while (true) {
+            SkipJsonWhitespace(text, position);
+            std::wstring key;
+            if (!ParseJsonStringValue(text, position, key)) {
+                return false;
+            }
+            SkipJsonWhitespace(text, position);
+            if (position >= text.size() || text[position] != L':') {
+                return false;
+            }
+            ++position;
+            JsonValue value;
+            if (!ParseJsonValue(text, position, value, depth + 1)) {
+                return false;
+            }
+            out.members.emplace_back(std::move(key), std::move(value));
+            SkipJsonWhitespace(text, position);
+            if (position >= text.size()) {
+                return false;
+            }
+            if (text[position] == L',') {
+                ++position;
+                continue;
+            }
+            if (text[position] == L'}') {
+                ++position;
+                return true;
+            }
+            return false;
+        }
+    }
+
+    if (ch == L'[') {
+        ++position;
+        out.kind = JsonValue::Kind::Array;
+        SkipJsonWhitespace(text, position);
+        if (position < text.size() && text[position] == L']') {
+            ++position;
+            return true;
+        }
+        while (true) {
+            JsonValue element;
+            if (!ParseJsonValue(text, position, element, depth + 1)) {
+                return false;
+            }
+            out.elements.push_back(std::move(element));
+            SkipJsonWhitespace(text, position);
+            if (position >= text.size()) {
+                return false;
+            }
+            if (text[position] == L',') {
+                ++position;
+                continue;
+            }
+            if (text[position] == L']') {
+                ++position;
+                return true;
+            }
+            return false;
+        }
+    }
+
+    if (ch == L'"') {
+        out.kind = JsonValue::Kind::String;
+        return ParseJsonStringValue(text, position, out.text);
+    }
+
+    if (text.compare(position, 4, L"true") == 0) {
+        position += 4;
+        out.kind = JsonValue::Kind::Boolean;
+        out.boolean = true;
+        return true;
+    }
+    if (text.compare(position, 5, L"false") == 0) {
+        position += 5;
+        out.kind = JsonValue::Kind::Boolean;
+        out.boolean = false;
+        return true;
+    }
+    if (text.compare(position, 4, L"null") == 0) {
+        position += 4;
+        out.kind = JsonValue::Kind::Null;
+        return true;
+    }
+
+    // Number: the scanner only has to stop on the first byte that cannot be
+    // part of one; the value itself stays a double because the document has no
+    // integers DoRun needs exactly.
+    const size_t numberStart = position;
+    if (position < text.size() && (text[position] == L'-' || text[position] == L'+')) {
+        ++position;
+    }
+    bool sawDigit = false;
+    while (position < text.size()) {
+        const wchar_t digit = text[position];
+        if ((digit >= L'0' && digit <= L'9') || digit == L'.' || digit == L'e' || digit == L'E' || digit == L'+' || digit == L'-') {
+            sawDigit = sawDigit || (digit >= L'0' && digit <= L'9');
+            ++position;
+            continue;
+        }
+        break;
+    }
+    if (!sawDigit) {
+        return false;
+    }
+    out.kind = JsonValue::Kind::Number;
+    out.number = _wtof(std::wstring(text.substr(numberStart, position - numberStart)).c_str());
+    return true;
+}
+
+bool ParseJson(std::wstring_view text, JsonValue& out) {
+    // A UTF-8 BOM reaches here as a leading character and is not part of JSON.
+    size_t position = text.starts_with(L"\xFEFF") ? 1 : 0;
+    if (!ParseJsonValue(text, position, out)) {
+        return false;
+    }
+    SkipJsonWhitespace(text, position);
+    return position >= text.size();
 }
 
 struct YamlLine {
@@ -3189,6 +3577,115 @@ void LoadLauncherAppearanceConfig() {
     UpdateLauncherBrushes();
 }
 
+// Locate scoopx on PATH. The cache import needs a command to call, and a bare
+// name is only useful if cmd.exe can resolve it.
+std::wstring FindScoopxOnPath() {
+    const wchar_t* candidates[] = { L"scoopx", L"scoopx.bat", L"scoopx.cmd", L"scoopx.exe" };
+    std::array<wchar_t, 32768> buffer {};
+    for (const wchar_t* name : candidates) {
+        buffer.fill(L'\0');
+        const DWORD length = SearchPathW(
+            nullptr,
+            name,
+            nullptr,
+            static_cast<DWORD>(buffer.size()),
+            buffer.data(),
+            nullptr);
+        if (length == 0 || length >= buffer.size()) {
+            continue;
+        }
+        std::error_code error;
+        const std::wstring found(buffer.data(), length);
+        if (std::filesystem::is_regular_file(found, error) && !error) {
+            return found;
+        }
+    }
+    return L"";
+}
+
+// SCOOPX in DoRun.yaml: import what scoopx has cached so the launcher also
+// searches software that was run once but never installed.
+//
+// SCOOPX:
+//   BIN: 'scoopx'                 # or a full path to scoopx.bat
+//   DATA_DIR: ''                  # optional --data-dir
+//   ENABLED: 1
+//   REFRESH_MINUTES: 10
+//   LAUNCH_MODE: 'direct'         # or 'scoopx'
+//   SHOW_WINDOW: 1
+//   SHOW_DESCRIPTION: 1
+//
+// Without a SCOOPX block the feature turns itself on when both scoopx and its
+// cache are present, so a machine that already uses scoopx needs no config.
+void ConfigureScoopxSupport(const std::wstring& configPath, const std::wstring& content) {
+    g_state.scoopxConfig = ScoopxConfig {};
+
+    const std::optional<std::wstring> block = ExtractYamlChildBlock(content, L"SCOOPX");
+    if (!block) {
+        // Nothing configured: adopt the cache only when it exists and there is a
+        // scoopx to ask. No block and no cache means the feature stays inert.
+        const std::wstring cacheDirectory = GetScoopxCacheDirectory();
+        if (cacheDirectory.empty()) {
+            return;
+        }
+        const std::wstring detectedBin = FindScoopxOnPath();
+        if (detectedBin.empty()) {
+            AppendHotkeyDebugLog(L"scoopx: cache found at " + cacheDirectory + L" but scoopx is not on PATH");
+            return;
+        }
+        g_state.scoopxConfig.enabled = true;
+        g_state.scoopxConfig.bin = detectedBin;
+        AppendHotkeyDebugLog(L"scoopx: using " + detectedBin + L" for " + cacheDirectory);
+        return;
+    }
+
+    const std::unordered_map<std::wstring, std::wstring> settings = ParseYamlRootScalarMap(*block);
+    auto getSetting = [&](std::wstring_view key) -> std::wstring {
+        const auto it = settings.find(Uppercase(Trim(key)));
+        return it == settings.end() ? std::wstring() : it->second;
+    };
+
+    // A SCOOPX block that exists is on, unless ENABLED says otherwise: an empty
+    // block (`SCOOPX:` alone) means "use the defaults".
+    g_state.scoopxConfig.enabled = true;
+    if (const std::wstring enabledSetting = Lowercase(Trim(getSetting(L"ENABLED"))); !enabledSetting.empty()) {
+        g_state.scoopxConfig.enabled = !(enabledSetting == L"0" || enabledSetting == L"false");
+    }
+
+    const std::wstring configuredBin = Trim(ExpandEnvironmentVariables(ExpandCommandVariables(getSetting(L"BIN"))));
+    if (!configuredBin.empty()) {
+        // A bare name goes through PATH; anything with a path separator or an
+        // .bat suffix is resolved against DoRun.yaml so a relative path works.
+        const bool looksLikePath = configuredBin.find_first_of(L"\\/") != std::wstring::npos ||
+            Lowercase(configuredBin).ends_with(L".bat") ||
+            Lowercase(configuredBin).ends_with(L".cmd") ||
+            Lowercase(configuredBin).ends_with(L".exe");
+        g_state.scoopxConfig.bin = looksLikePath ? ResolveConfiguredPath(configuredBin, configPath) : configuredBin;
+    }
+
+    const std::wstring configuredDataDirectory =
+        Trim(ExpandEnvironmentVariables(ExpandCommandVariables(getSetting(L"DATA_DIR"))));
+    if (!configuredDataDirectory.empty()) {
+        g_state.scoopxConfig.dataDirectory = ResolveConfiguredPath(configuredDataDirectory, configPath);
+    }
+
+    if (const std::wstring refresh = Trim(getSetting(L"REFRESH_MINUTES")); !refresh.empty()) {
+        g_state.scoopxConfig.refreshMinutes = std::clamp(_wtoi(refresh.c_str()), 0, 1440);
+    }
+
+    if (const std::wstring mode = Lowercase(Trim(getSetting(L"LAUNCH_MODE"))); !mode.empty()) {
+        g_state.scoopxConfig.launchMode = mode == L"scoopx" ? L"scoopx" : L"direct";
+    }
+
+    if (const std::wstring showWindow = Trim(getSetting(L"SHOW_WINDOW")); !showWindow.empty()) {
+        g_state.scoopxConfig.showCommand = _wtoi(showWindow.c_str());
+    }
+
+    if (const std::wstring showDescription = Lowercase(Trim(getSetting(L"SHOW_DESCRIPTION"))); !showDescription.empty()) {
+        g_state.scoopxConfig.showDescription = !(showDescription == L"0" || showDescription == L"false");
+    }
+}
+
 void LoadCommandVariables() {
     g_state.editorConfig = EditorConfig {};
     g_state.viewerConfig = ViewerConfig {};
@@ -3198,6 +3695,9 @@ void LoadCommandVariables() {
     const std::wstring configPath = FindConfigPath(kConfigFileName);
     const std::wstring content = LoadUtf8TextFile(configPath);
     if (content.empty()) {
+        // No DoRun.yaml at all: still pick up a scoopx cache when both sides are
+        // present, so the feature works without a config file.
+        ConfigureScoopxSupport(configPath, content);
         return;
     }
 
@@ -3206,6 +3706,7 @@ void LoadCommandVariables() {
         g_state.commandVariables.insert_or_assign(std::move(key), std::move(value));
     }
     ConfigureAliasSupport(configPath, content);
+    ConfigureScoopxSupport(configPath, content);
     if (const auto it = g_state.commandVariables.find(L"EDITOR"); it != g_state.commandVariables.end()) {
         g_state.editorConfig.commandLine = Trim(ExpandCommandVariables(it->second));
     }
@@ -3982,7 +4483,15 @@ bool LaunchInlineBatchScript(const LaunchItem& item, HANDLE* launchedProcess = n
     const std::wstring cwdText = ExpandRuntimeVariables(item.workingDirectory, rawCommand, rawWorkingDir);
     const int effectiveShowCommand = showCommandOverride.value_or(item.showCommand);
     const DWORD extraCreationFlags = effectiveShowCommand == SW_HIDE ? CREATE_NO_WINDOW : 0;
-    return LaunchProcessCommand(commandLine, cwdText, effectiveShowCommand, item.priorityClass, extraCreationFlags, launchedProcess);
+    return LaunchProcessCommand(
+        commandLine,
+        cwdText,
+        effectiveShowCommand,
+        item.priorityClass,
+        extraCreationFlags,
+        launchedProcess,
+        &item.environmentVariables,
+        &item.environmentPathPrefixes);
 }
 
 std::optional<UINT> ParseHotkeyVirtualKey(std::wstring_view text) {
@@ -4354,15 +4863,100 @@ std::wstring QuoteCommandLineArgument(std::wstring_view argument) {
     return quoted;
 }
 
+// Build a CREATE_UNICODE_ENVIRONMENT block from the process environment plus
+// per-item overrides. PATH prefixes are prepended, which is what a package's
+// env_add_path means; every other override replaces the inherited value.
+std::vector<wchar_t> BuildItemEnvironmentBlock(
+    const std::vector<std::pair<std::wstring, std::wstring>>& overrides,
+    const std::vector<std::wstring>& pathPrefixes) {
+    std::vector<std::pair<std::wstring, std::wstring>> entries;
+    if (LPWCH block = GetEnvironmentStringsW(); block != nullptr) {
+        for (const wchar_t* entry = block; *entry != L'\0'; entry += wcslen(entry) + 1) {
+            const std::wstring line(entry);
+            // An entry starting with '=' is a per-drive current directory; keep
+            // it intact instead of parsing it as name=value.
+            const size_t separator = line.find(L'=', line.starts_with(L"=") ? 1 : 0);
+            if (separator == std::wstring::npos) {
+                continue;
+            }
+            entries.emplace_back(line.substr(0, separator), line.substr(separator + 1));
+        }
+        FreeEnvironmentStringsW(block);
+    }
+
+    auto findEntry = [&entries](std::wstring_view name) -> std::pair<std::wstring, std::wstring>* {
+        for (auto& entry : entries) {
+            if (entry.first.size() == name.size() &&
+                _wcsnicmp(entry.first.c_str(), name.data(), name.size()) == 0) {
+                return &entry;
+            }
+        }
+        return nullptr;
+    };
+
+    if (!pathPrefixes.empty()) {
+        std::wstring prefix;
+        for (const std::wstring& directory : pathPrefixes) {
+            if (directory.empty()) {
+                continue;
+            }
+            if (!prefix.empty()) {
+                prefix += L';';
+            }
+            prefix += directory;
+        }
+        if (!prefix.empty()) {
+            if (auto* existing = findEntry(L"PATH")) {
+                existing->second = prefix + L';' + existing->second;
+            } else {
+                entries.emplace_back(L"Path", std::move(prefix));
+            }
+        }
+    }
+
+    for (const auto& [name, value] : overrides) {
+        if (name.empty() || name.find(L'=') != std::wstring::npos) {
+            continue;
+        }
+        if (auto* existing = findEntry(name)) {
+            existing->second = value;
+        } else {
+            entries.emplace_back(name, value);
+        }
+    }
+
+    std::vector<wchar_t> result;
+    result.reserve(entries.size() * 32 + 1);
+    for (const auto& entry : entries) {
+        const std::wstring line = entry.first + L"=" + entry.second;
+        result.insert(result.end(), line.begin(), line.end());
+        result.push_back(L'\0');
+    }
+    result.push_back(L'\0');
+    return result;
+}
+
 bool LaunchProcessCommand(
     std::wstring_view commandLineText,
     std::wstring_view workingDirectoryText,
     int showCommand,
     DWORD priorityClass,
     DWORD extraCreationFlags,
-    HANDLE* launchedProcess) {
+    HANDLE* launchedProcess,
+    const std::vector<std::pair<std::wstring, std::wstring>>* environmentVariables,
+    const std::vector<std::wstring>* environmentPathPrefixes) {
     if (launchedProcess != nullptr) {
         *launchedProcess = nullptr;
+    }
+
+    // Only build a block when the item actually carries something: every other
+    // launch keeps inheriting the process environment as before.
+    std::vector<wchar_t> environmentBlock;
+    if ((environmentVariables != nullptr && !environmentVariables->empty()) ||
+        (environmentPathPrefixes != nullptr && !environmentPathPrefixes->empty())) {
+        environmentBlock = BuildItemEnvironmentBlock(
+            environmentVariables != nullptr ? *environmentVariables : std::vector<std::pair<std::wstring, std::wstring>> {},
+            environmentPathPrefixes != nullptr ? *environmentPathPrefixes : std::vector<std::wstring> {});
     }
 
     std::wstring commandLine = ExpandEnvironmentVariables(commandLineText);
@@ -4378,7 +4972,8 @@ bool LaunchProcessCommand(
     PROCESS_INFORMATION processInfo {};
     const wchar_t* workingDirectory = workingDirectoryBuffer.empty() ? nullptr : workingDirectoryBuffer.c_str();
     const DWORD creationFlags = CREATE_UNICODE_ENVIRONMENT | priorityClass | extraCreationFlags;
-    const BOOL ok = CreateProcessW(nullptr, mutableCommand.data(), nullptr, nullptr, FALSE, creationFlags, nullptr, workingDirectory, &startupInfo, &processInfo);
+    LPVOID environmentPtr = environmentBlock.empty() ? nullptr : static_cast<LPVOID>(environmentBlock.data());
+    const BOOL ok = CreateProcessW(nullptr, mutableCommand.data(), nullptr, nullptr, FALSE, creationFlags, environmentPtr, workingDirectory, &startupInfo, &processInfo);
     if (ok == FALSE) {
         if (showCommand == SW_HIDE) {
             return false;
@@ -8431,9 +9026,530 @@ void LoadAliasCommandItems(bool appendToResultItems) {
     AppendAliasItemsToCollections(g_state.aliasImportCache.items, appendToResultItems);
 }
 
+// ----------------------------------------------------------------------------
+// Scoopx: search software that scoopx has cached but never installed
+// ----------------------------------------------------------------------------
+
+std::wstring GetScoopxSupportDirectory() {
+    const std::wstring localAppDataDirectory = GetLocalAppDataDirectory();
+    if (!localAppDataDirectory.empty()) {
+        return (std::filesystem::path(localAppDataDirectory) / L"scoopx-support").wstring();
+    }
+    return (std::filesystem::path(GetModuleDirectory()) / L"scoopx-support").wstring();
+}
+
+std::wstring GetScoopxExportPath() {
+    return (std::filesystem::path(GetScoopxSupportDirectory()) / L"scoopx-export.json").wstring();
+}
+
+std::wstring GetScoopxStderrPath() {
+    return (std::filesystem::path(GetScoopxSupportDirectory()) / L"scoopx-export.stderr.txt").wstring();
+}
+
+std::wstring GetScoopxDiagnosticsLogPath() {
+    return (std::filesystem::path(GetScoopxSupportDirectory()) / L"scoopx-diagnostics.log").wstring();
+}
+
+// The cache root scoopx would use. Only needed to notice that a new package was
+// cached; index.json alone would miss a purge that removed a root on disk.
+std::wstring GetScoopxCacheDirectory() {
+    std::error_code error;
+    std::wstring dataDirectory = g_state.scoopxConfig.dataDirectory;
+    if (dataDirectory.empty()) {
+        // What the last export reported (it honours $env:SCOOPX_DATA on its own),
+        // then the default location.
+        dataDirectory = g_state.scoopxImportCache.resolvedDataRoot;
+    }
+    if (dataDirectory.empty()) {
+        // GetLocalAppDataDirectory() already appends DoRun's own folder, so the
+        // scoopx root has to be read from the environment instead.
+        std::array<wchar_t, MAX_PATH> buffer {};
+        const DWORD length = GetEnvironmentVariableW(L"LOCALAPPDATA", buffer.data(), static_cast<DWORD>(buffer.size()));
+        if (length == 0 || length >= buffer.size()) {
+            return L"";
+        }
+        dataDirectory = (std::filesystem::path(std::wstring(buffer.data(), length)) / L"scoopx").wstring();
+    }
+    std::wstring cacheDirectory = (std::filesystem::path(dataDirectory) / L"cache").wstring();
+    if (!std::filesystem::is_directory(cacheDirectory, error) || error) {
+        return L"";
+    }
+    return cacheDirectory;
+}
+
+void AppendSignatureEntry(std::wostringstream& signature, const std::wstring& label, std::wstring_view path) {
+    std::error_code error;
+    const bool exists = !path.empty() && std::filesystem::exists(std::wstring(path), error) && !error;
+    long long tickCount = 0;
+    if (exists) {
+        error.clear();
+        const auto lastWriteTime = std::filesystem::last_write_time(std::wstring(path), error);
+        if (!error) {
+            tickCount = static_cast<long long>(lastWriteTime.time_since_epoch().count());
+        }
+    }
+    signature << label << L'=' << path << L'|' << (exists ? 1 : 0) << L'|' << tickCount << L'\n';
+}
+
+std::wstring BuildScoopxImportDependencySignature() {
+    if (!g_state.scoopxConfig.enabled || g_state.scoopxConfig.bin.empty()) {
+        return L"";
+    }
+
+    std::wostringstream signature;
+    signature << L"bin=" << g_state.scoopxConfig.bin << L'\n';
+    signature << L"data=" << g_state.scoopxConfig.dataDirectory << L'\n';
+    signature << L"mode=" << g_state.scoopxConfig.launchMode << L'\n';
+    signature << L"show=" << g_state.scoopxConfig.showCommand << L'\n';
+    signature << L"description=" << (g_state.scoopxConfig.showDescription ? 1 : 0) << L'\n';
+
+    // A newly cached package changes the cache directory's mtime, and a purge
+    // changes it too; index.json is the second half (a re-install of the same
+    // package rewrites it without touching the directory listing).
+    if (const std::wstring cacheDirectory = GetScoopxCacheDirectory(); !cacheDirectory.empty()) {
+        AppendSignatureEntry(signature, L"cache", cacheDirectory);
+        AppendSignatureEntry(signature, L"index",
+            (std::filesystem::path(cacheDirectory).parent_path() / L"index.json").wstring());
+    }
+
+    // A scoopx update can change the export without touching the cache (an
+    // older build has no `cache export` at all), so the script's mtime counts.
+    const std::wstring binPath = std::filesystem::path(g_state.scoopxConfig.bin).has_parent_path()
+        ? g_state.scoopxConfig.bin
+        : FindScoopxOnPath();
+    if (!binPath.empty()) {
+        AppendSignatureEntry(signature, L"binfile", binPath);
+    }
+    return signature.str();
+}
+
+void ReportScoopxDiagnostics(const std::wstring& diagnostics) {
+    if (diagnostics.empty()) {
+        if (!g_state.reportedScoopxDiagnostics.empty()) {
+            g_state.reportedScoopxDiagnostics.clear();
+            g_state.pendingScoopxNotice = false;
+            AppendUtf8TextFile(GetScoopxDiagnosticsLogPath(), FormatLocalTimestampPrefix() + L"[cleared]\n");
+            AppendHotkeyDebugLog(L"scoopx diagnostics cleared.");
+        }
+        return;
+    }
+    if (diagnostics == g_state.reportedScoopxDiagnostics) {
+        return;
+    }
+    g_state.reportedScoopxDiagnostics = diagnostics;
+
+    std::wstring collapsed;
+    for (const wchar_t ch : diagnostics) {
+        if (ch == L'\r' || ch == L'\n') {
+            if (collapsed.empty() || collapsed.back() != L' ') {
+                collapsed.push_back(L' ');
+            }
+            continue;
+        }
+        collapsed.push_back(ch);
+    }
+    AppendUtf8TextFile(GetScoopxDiagnosticsLogPath(), FormatLocalTimestampPrefix() + Trim(collapsed) + L"\n");
+    AppendHotkeyDebugLog(L"scoopx diagnostics: " + Trim(collapsed));
+
+    // Reloads can run while the user is typing, so the box is deferred to the
+    // next time the launcher is shown (same rule as the aliasc diagnostics).
+    g_state.pendingScoopxNotice = true;
+}
+
+void ShowPendingScoopxNotice() {
+    if (!g_state.pendingScoopxNotice || g_state.reportedScoopxDiagnostics.empty()) {
+        return;
+    }
+    if (g_state.hostWindow == nullptr) {
+        return;
+    }
+
+    g_state.pendingScoopxNotice = false;
+    const std::wstring message =
+        L"scoopx could not list its cached software, so those entries are missing from the launcher:\n\n" +
+        g_state.reportedScoopxDiagnostics +
+        L"\n\nCheck Scoopx.BIN in DoRun.yaml (it must be scoopx.bat) and that scoopx runs from a terminal.\n"
+        L"Details: " + GetScoopxDiagnosticsLogPath();
+    MessageBoxW(
+        g_state.launcherWindow != nullptr ? g_state.launcherWindow : g_state.hostWindow,
+        message.c_str(),
+        L"DoRun Scoopx Import",
+        MB_OK | MB_ICONWARNING | MB_SETFOREGROUND | MB_TOPMOST);
+}
+
+std::wstring BuildScoopxCommandLine(std::wstring_view bin, std::wstring_view dataDirectory, std::wstring_view arguments) {
+    std::wstring commandLine = QuoteCommandLineArgument(std::wstring(bin));
+    if (!dataDirectory.empty()) {
+        commandLine += L" --data-dir " + QuoteCommandLineArgument(std::wstring(dataDirectory));
+    }
+    commandLine += L" ";
+    commandLine += arguments;
+    return commandLine;
+}
+
+// Run `scoopx cache export --json` once and return the parsed document.
+bool RunScoopxExport(std::wstring_view workingDirectory, JsonValue& out, std::wstring& diagnostics) {
+    std::error_code error;
+    const std::filesystem::path supportDirectory = GetScoopxSupportDirectory();
+    std::filesystem::create_directories(supportDirectory, error);
+    if (error) {
+        diagnostics = L"Cannot create " + supportDirectory.wstring() + L" (error " +
+            std::to_wstring(error.value()) + L")";
+        return false;
+    }
+
+    const std::wstring exportPath = GetScoopxExportPath();
+    const std::wstring stderrPath = GetScoopxStderrPath();
+    std::filesystem::remove(exportPath, error);
+    error.clear();
+    std::filesystem::remove(stderrPath, error);
+
+    // Never let a half-written document be read back as an empty cache: the
+    // redirect target does not exist until the process writes it, so a failed
+    // run leaves no file at all and the caller keeps its previous import.
+    std::wstring inner = BuildScoopxCommandLine(
+        g_state.scoopxConfig.bin,
+        g_state.scoopxConfig.dataDirectory,
+        L"cache export --json --compress") +
+        L" > " + QuoteCommandLineArgument(exportPath) +
+        L" 2> " + QuoteCommandLineArgument(stderrPath);
+    const std::wstring commandLine = L"cmd.exe /d /c \"" + inner + L"\"";
+    if (!RunProcessAndWaitHidden(commandLine, workingDirectory)) {
+        const std::wstring stderrText = Trim(LoadOemTextFile(stderrPath));
+        diagnostics = stderrText.empty()
+            ? L"scoopx exited with an error (bin: " + g_state.scoopxConfig.bin + L")"
+            : stderrText;
+        return false;
+    }
+
+    const std::wstring document = LoadUtf8TextFile(exportPath);
+    bool parsed = !document.empty() && ParseJson(document, out);
+    if (!parsed) {
+        // An older scoopx (or a redirected stdout it did not set to UTF-8)
+        // writes the document in the console code page. The JSON structure
+        // stays ASCII, so a second decode is enough to read non-ASCII strings.
+        const std::wstring oemDocument = LoadOemTextFile(exportPath);
+        if (!oemDocument.empty() && oemDocument != document) {
+            parsed = ParseJson(oemDocument, out);
+        }
+    }
+    if (!parsed) {
+        const std::wstring stderrText = Trim(LoadOemTextFile(stderrPath));
+        if (!stderrText.empty()) {
+            diagnostics = stderrText;
+        } else if (document.empty()) {
+            diagnostics = L"scoopx printed nothing";
+        } else {
+            diagnostics = L"scoopx printed output DoRun cannot read (expected `cache export --json`); "
+                L"update scoopx or point Scoopx.BIN at scoopx.bat. First bytes: " +
+                document.substr(0, 120);
+        }
+        return false;
+    }
+    const std::wstring stderrText = Trim(LoadOemTextFile(stderrPath));
+    if (!stderrText.empty()) {
+        // Non-fatal: a warning (e.g. an unreadable index) still leaves a usable
+        // document, but it is worth logging once.
+        AppendHotkeyDebugLog(L"scoopx export stderr: " + stderrText);
+    }
+    return true;
+}
+
+// Turn one export entry point into a launcher item.
+LaunchItem MakeScoopxItem(
+    const JsonValue& entry,
+    const JsonValue& point,
+    std::wstring_view package,
+    std::wstring_view version,
+    std::wstring_view description,
+    const std::vector<std::wstring>* envAddPath,
+    const JsonValue* envSet) {
+    LaunchItem item {};
+    item.name = point.GetString(L"label");
+    if (item.name.empty()) {
+        return item;
+    }
+    // Shortcut labels can be nested ('7-Zip\7-Zip File Manager'); the launcher
+    // shows one line per entry, so the path separator becomes a separator.
+    for (wchar_t& ch : item.name) {
+        if (ch == L'\\' || ch == L'/') {
+            ch = L' ';
+        }
+    }
+    item.name = Trim(item.name);
+    if (item.name.empty()) {
+        return item;
+    }
+
+    const std::wstring path = point.GetString(L"path");
+    if (path.empty()) {
+        return item;
+    }
+
+    // Direct mode runs the cached executable with the package's environment:
+    // no scoopx process, no console window. Scoopx mode re-enters scoopx, which
+    // also handles shims and shell scripts, at the cost of a process and a
+    // flash of console.
+    if (g_state.scoopxConfig.launchMode == L"scoopx") {
+        const std::wstring label = point.GetString(L"label");
+        item.commandLine = BuildScoopxCommandLine(
+            g_state.scoopxConfig.bin,
+            g_state.scoopxConfig.dataDirectory,
+            L"--silent --cached-only --from " + QuoteCommandLineArgument(std::wstring(package)) + L" " +
+                QuoteCommandLineArgument(label));
+    } else {
+        item.commandLine = QuoteCommandLineArgument(path);
+        for (const std::wstring& argument : point.GetStringArray(L"args")) {
+            item.commandLine += L" " + QuoteCommandLineArgument(argument);
+        }
+    }
+
+    const std::wstring appDirectory = entry.GetString(L"app_dir");
+    item.workingDirectory = appDirectory.empty() ? std::wstring() : appDirectory;
+    const std::wstring kind = point.GetString(L"kind");
+
+    if (g_state.scoopxConfig.showDescription) {
+        std::wstring preview = L"scoopx ";
+        preview += kind.empty() ? std::wstring_view(L"cached") : std::wstring_view(kind);
+        preview += L": ";
+        preview += package;
+        if (!version.empty()) {
+            preview += L" ";
+            preview += version;
+        }
+        if (!description.empty()) {
+            // \u00B7 is U+00B7 MIDDLE DOT, written as an escape so the literal
+            // does not depend on the compiler's source charset.
+            preview += L" \u00B7 ";
+            for (const wchar_t ch : description) {
+                preview.push_back(ch == L'\r' || ch == L'\n' || ch == L'\t' ? L' ' : ch);
+            }
+        }
+        item.description = std::move(preview);
+    } else {
+        item.description = L"scoopx: " + std::wstring(package);
+    }
+
+    // The environment the package expects. Without it a cached GUI app can
+    // start with an empty config directory or miss its own DLL directory.
+    if (envAddPath != nullptr) {
+        for (const std::wstring& directory : *envAddPath) {
+            if (!directory.empty()) {
+                item.environmentPathPrefixes.push_back(directory);
+            }
+        }
+    }
+    if (envSet != nullptr && envSet->kind == JsonValue::Kind::Object) {
+        for (const auto& member : envSet->members) {
+            if (member.first.empty() || member.second.kind != JsonValue::Kind::String) {
+                continue;
+            }
+            item.environmentVariables.emplace_back(member.first, member.second.text);
+        }
+    }
+
+    item.sourceKind = ItemSourceKind::Scoopx;
+    item.showCommand = g_state.scoopxConfig.showCommand;
+    return item;
+}
+
+// Map one export document to launcher items. Returns false when the document
+// has no usable 'entries' array.
+bool BuildScoopxItems(const JsonValue& document, std::vector<LaunchItem>& out) {
+    const JsonValue* entries = document.Find(L"entries");
+    if (entries == nullptr || entries->kind != JsonValue::Kind::Array) {
+        return false;
+    }
+
+    for (const JsonValue& entry : entries->elements) {
+        if (entry.kind != JsonValue::Kind::Object) {
+            continue;
+        }
+        // 'incomplete' is failed-install residue and 'no-entry-point' is a
+        // package with nothing to run; neither can be launched.
+        const std::wstring status = entry.GetString(L"status");
+        if (status != L"cached" && status != L"unindexed") {
+            continue;
+        }
+        const std::wstring package = entry.GetString(L"package");
+        if (package.empty()) {
+            continue;
+        }
+        const std::wstring version = entry.GetString(L"version");
+        const std::wstring description = entry.GetString(L"description");
+        const std::vector<std::wstring> envAddPath = entry.GetStringArray(L"env_add_path");
+        const JsonValue* envSet = entry.Find(L"env_set");
+
+        const JsonValue* points = entry.Find(L"entry_points");
+        if (points == nullptr || points->kind != JsonValue::Kind::Array) {
+            continue;
+        }
+        // Two entry points of one package can share a label: a GUI shortcut and
+        // a console bin both called 'fmedia'. The first keeps the label; the
+        // next one is named after its own executable, which is exactly what
+        // tells them apart (fmedia vs fmedia-gui).
+        std::unordered_set<std::wstring> usedNames;
+        for (const JsonValue& point : points->elements) {
+            if (point.kind != JsonValue::Kind::Object) {
+                continue;
+            }
+            LaunchItem item = MakeScoopxItem(entry, point, package, version, description, &envAddPath, envSet);
+            if (item.name.empty() || item.commandLine.empty()) {
+                continue;
+            }
+            std::wstring nameKey = NormalizeCommandNameKey(item.name);
+            if (usedNames.contains(nameKey)) {
+                const std::wstring stem =
+                    std::filesystem::path(point.GetString(L"path")).stem().wstring();
+                if (!stem.empty() && !usedNames.contains(NormalizeCommandNameKey(stem))) {
+                    item.name = stem;
+                    nameKey = NormalizeCommandNameKey(item.name);
+                }
+            }
+            usedNames.insert(nameKey);
+            PopulateSearchFields(item);
+            item.itemKey = BuildItemKey(item.sourceKind, BuildCommandIdentity(item), item.workingDirectory);
+            out.push_back(std::move(item));
+        }
+    }
+    return true;
+}
+
+std::wstring GetScoopxSignaturePath() {
+    return (std::filesystem::path(GetScoopxSupportDirectory()) / L"scoopx-export.signature").wstring();
+}
+
+// Compare signatures ignoring line-ending style: SaveUtf8TextFile writes CRLF,
+// the in-memory signature uses LF.
+std::wstring NormalizeSignatureText(std::wstring_view text) {
+    std::wstring normalized(Trim(text));
+    normalized.erase(std::remove(normalized.begin(), normalized.end(), L'\r'), normalized.end());
+    return normalized;
+}
+
+// Reuse the export a previous DoRun left on disk when the cache has not changed
+// since. Starting scoopx costs about two seconds (PowerShell startup), and that
+// would otherwise be paid on every launch.
+bool TryLoadScoopxItemsFromDisk(
+    const std::wstring& dependencySignature,
+    std::vector<LaunchItem>& out,
+    std::wstring& resolvedDataRoot) {
+    const std::wstring recordedSignature = LoadUtf8TextFile(GetScoopxSignaturePath());
+    if (recordedSignature.empty() ||
+        NormalizeSignatureText(recordedSignature) != NormalizeSignatureText(dependencySignature)) {
+        return false;
+    }
+    const std::wstring document = LoadUtf8TextFile(GetScoopxExportPath());
+    if (document.empty()) {
+        return false;
+    }
+    JsonValue parsed;
+    if (!ParseJson(document, parsed)) {
+        return false;
+    }
+    out.clear();
+    if (!BuildScoopxItems(parsed, out)) {
+        out.clear();
+        return false;
+    }
+    resolvedDataRoot = parsed.GetString(L"data_root");
+    return true;
+}
+
+void SaveScoopxSignature(const std::wstring& dependencySignature) {
+    std::error_code error;
+    std::filesystem::create_directories(GetScoopxSupportDirectory(), error);
+    SaveUtf8TextFile(GetScoopxSignaturePath(), dependencySignature);
+}
+
+void LoadScoopxCommandItems(bool appendToResultItems) {
+    if (!g_state.scoopxConfig.enabled || g_state.scoopxConfig.bin.empty()) {
+        return;
+    }
+
+    const std::wstring dependencySignature = BuildScoopxImportDependencySignature();
+    const ULONGLONG now = GetTickCount64();
+    const ULONGLONG refreshIntervalMs =
+        static_cast<ULONGLONG>(std::max(g_state.scoopxConfig.refreshMinutes, 0)) * 60ULL * 1000ULL;
+    const ULONGLONG retryBackoffMs = refreshIntervalMs != 0 ? refreshIntervalMs : 60000ULL;
+
+    const bool itemsCurrent = g_state.scoopxImportCache.valid &&
+        g_state.scoopxImportCache.dependencySignature == dependencySignature;
+    const bool refreshDue = itemsCurrent && refreshIntervalMs != 0 &&
+        g_state.scoopxImportCache.lastRunTick != 0 &&
+        (now - g_state.scoopxImportCache.lastRunTick) >= refreshIntervalMs;
+    if (itemsCurrent && !refreshDue) {
+        AppendAliasItemsToCollections(g_state.scoopxImportCache.items, appendToResultItems);
+        return;
+    }
+
+    // The last export failed for this same cache state: keep whatever was
+    // imported before and wait out the backoff instead of blocking the UI on
+    // every launcher open.
+    if (!itemsCurrent &&
+        g_state.scoopxImportCache.lastAttemptSignature == dependencySignature &&
+        g_state.scoopxImportCache.lastAttemptTick != 0 &&
+        (now - g_state.scoopxImportCache.lastAttemptTick) < retryBackoffMs) {
+        if (g_state.scoopxImportCache.valid) {
+            AppendAliasItemsToCollections(g_state.scoopxImportCache.items, appendToResultItems);
+        }
+        return;
+    }
+
+    std::vector<LaunchItem> importedItems;
+    std::wstring resolvedDataRoot;
+    bool haveItems = false;
+
+    // 1. The document a previous run left on disk, if the cache has not moved
+    //    since: no subprocess at all. A due time-based refresh skips this on
+    //    purpose, otherwise REFRESH_MINUTES would never actually re-run.
+    if (!refreshDue && TryLoadScoopxItemsFromDisk(dependencySignature, importedItems, resolvedDataRoot)) {
+        haveItems = true;
+        ReportScoopxDiagnostics(L"");
+        AppendHotkeyDebugLog(L"scoopx: reused the saved export (" +
+            std::to_wstring(importedItems.size()) + L" items)");
+    }
+
+    // 2. Ask scoopx. scoopx.bat resolves its own directory, so the launcher's
+    //    directory is as good a working directory as any.
+    if (!haveItems) {
+        JsonValue document;
+        std::wstring diagnostics;
+        g_state.scoopxImportCache.lastAttemptSignature = dependencySignature;
+        g_state.scoopxImportCache.lastAttemptTick = now;
+        if (!RunScoopxExport(GetModuleDirectory(), document, diagnostics)) {
+            ReportScoopxDiagnostics(diagnostics);
+            if (g_state.scoopxImportCache.valid) {
+                // Keep showing what was imported last time instead of dropping
+                // every scoopx entry because one run failed.
+                AppendAliasItemsToCollections(g_state.scoopxImportCache.items, appendToResultItems);
+            }
+            return;
+        }
+        ReportScoopxDiagnostics(L"");
+        resolvedDataRoot = document.GetString(L"data_root");
+        if (!BuildScoopxItems(document, importedItems)) {
+            ReportScoopxDiagnostics(L"scoopx returned a document without an 'entries' array");
+            return;
+        }
+        // Only a document that mapped cleanly is worth reusing next time.
+        SaveScoopxSignature(dependencySignature);
+    }
+
+    if (!resolvedDataRoot.empty()) {
+        g_state.scoopxImportCache.resolvedDataRoot = resolvedDataRoot;
+    }
+    g_state.scoopxImportCache.dependencySignature = dependencySignature;
+    g_state.scoopxImportCache.items = std::move(importedItems);
+    g_state.scoopxImportCache.valid = true;
+    g_state.scoopxImportCache.lastRunTick = now;
+    AppendAliasItemsToCollections(g_state.scoopxImportCache.items, appendToResultItems);
+}
+
 void LoadCommandItems(bool appendToResultItems = true) {
     g_state.commandItemsByName.clear();
     LoadAliasCommandItems(appendToResultItems);
+    LoadScoopxCommandItems(appendToResultItems);
 
     std::wifstream stream(FindConfigPath(kCommandFileName));
     if (!stream.is_open()) {
@@ -9779,7 +10895,13 @@ void RebuildResultList() {
         }
         int matchScore = ComputeMatchScore(item, normalizedTokens);
         if (matchScore < 0) {
-            if (item.sourceKind == ItemSourceKind::AliasDsl && !normalizedTokens.empty() &&
+            // An exact name followed by arguments ('aria2c --version', 'gh pr
+            // list') is how these sources are meant to be used: the trailing
+            // text is appended to the command line at launch time, so it must
+            // not make the item drop out of the results.
+            const bool acceptsTrailingArguments =
+                item.sourceKind == ItemSourceKind::AliasDsl || item.sourceKind == ItemSourceKind::Scoopx;
+            if (acceptsTrailingArguments && !normalizedTokens.empty() &&
                 Lowercase(item.name) == normalizedTokens.front()) {
                 matchScore = 100;
             } else {
@@ -10084,7 +11206,7 @@ bool LaunchConfiguredItem(const LaunchItem& item, bool hideLauncherOnSuccess, st
     // runtime variables ${CMD} and ${CWD} expand to the concrete values
     // rather than recursing into themselves.
     std::wstring rawCommand = item.commandLine;
-    if (item.sourceKind == ItemSourceKind::AliasDsl) {
+    if (item.sourceKind == ItemSourceKind::AliasDsl || item.sourceKind == ItemSourceKind::Scoopx) {
         const std::wstring searchQuery = ParseLauncherQuery(GetControlText(g_state.searchEdit)).text;
         const std::wstring lowerQuery = Lowercase(searchQuery);
         const std::wstring lowerName = Lowercase(item.name);
@@ -10102,7 +11224,15 @@ bool LaunchConfiguredItem(const LaunchItem& item, bool hideLauncherOnSuccess, st
     const std::wstring cwdText = ExpandRuntimeVariables(rawWorkingDir, rawCommand, rawWorkingDir);
     const int effectiveShowCommand = showCommandOverride.value_or(item.showCommand);
     const bool launched = item.inlineBatchScript.empty()
-        ? LaunchProcessCommand(cmdText, cwdText, effectiveShowCommand, item.priorityClass)
+        ? LaunchProcessCommand(
+              cmdText,
+              cwdText,
+              effectiveShowCommand,
+              item.priorityClass,
+              0,
+              nullptr,
+              &item.environmentVariables,
+              &item.environmentPathPrefixes)
         : LaunchInlineBatchScript(item, nullptr, effectiveShowCommand);
     if (!launched) {
         return false;
@@ -10244,7 +11374,7 @@ std::optional<std::wstring> BuildCopyableCommandText(size_t index) {
     }
 
     std::wstring rawCommand = item.inlineBatchScript.empty() ? item.commandLine : item.inlineBatchScript;
-    if (item.sourceKind == ItemSourceKind::AliasDsl) {
+    if (item.sourceKind == ItemSourceKind::AliasDsl || item.sourceKind == ItemSourceKind::Scoopx) {
         const std::wstring lowerQuery = Lowercase(searchQuery);
         const std::wstring lowerName = Lowercase(item.name);
         if (lowerQuery.starts_with(lowerName)) {
@@ -10926,6 +12056,7 @@ void ShowLauncher() {
     // notice is modal, and showing it afterwards would leave the launcher
     // hidden by the visibility timer when the box takes the foreground.
     ShowPendingAliasDiagnosticsNotice();
+    ShowPendingScoopxNotice();
     ShowWindow(g_state.launcherWindow, SW_SHOW);
     SetForegroundWindow(g_state.launcherWindow);
     SetFocus(g_state.searchEdit);

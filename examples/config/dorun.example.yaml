@@ -118,6 +118,29 @@ ALIASES:
   # when FILE is missing, and SHORTCUT_MAP may be used on its own.
   #SHORTCUT_MAP: 'C:\~\.config\ShortcutMap.yaml'
 
+# Optional scoopx integration: import what scoopx has cached, so packages that
+# were run once with `scoopx <pkg>` but never installed are also searchable.
+# Requires scoopx 1.11.0+ (`scoopx cache export`).
+#
+# This whole block is optional: without it DoRun adopts the cache as soon as
+# %LOCALAPPDATA%\scoopx\cache exists and `scoopx` is on PATH. Keep the block
+# only to change something - ENABLED: 0 turns the import off.
+#SCOOPX:
+  # 'scoopx' through PATH, or a full path to scoopx.bat.
+  #BIN: 'scoopx'
+  # Optional --data-dir for a cache root outside %LOCALAPPDATA%\scoopx.
+  #DATA_DIR: 'D:\scoopx'
+  #ENABLED: 1
+  # Optional. Re-run the export every N minutes even when nothing changed.
+  # Default 0: import once, then only when the cache changes.
+  #REFRESH_MINUTES: 10
+  # 'direct' runs the cached exe with the package's env (fast, no console).
+  # 'scoopx' re-enters scoopx (also covers shims/scripts, slower).
+  #LAUNCH_MODE: 'scoopx'
+  # 0 = SW_HIDE, 1 = SW_SHOWNORMAL (default).
+  #SHOW_WINDOW: 1
+  #SHOW_DESCRIPTION: 1
+
 # File search through Everything (optional).
 #
 # Uses the index that Everything already maintains, so DoRun adds no index of
