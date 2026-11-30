@@ -483,11 +483,13 @@ Color settings use `#RRGGBB` or `RRGGBB`.
 - `ALIASES` (with `FILE`, `COMPILER`, `SHORTCUT_MAP`, `SHOW_WINDOW`, `SHOW_DEFINITION`)
 - `SCOOPX` (with `BIN`, `DATA_DIR`, `ENABLED`, `REFRESH_MINUTES`, `LAUNCH_MODE`, `SHOW_WINDOW`, `SHOW_DESCRIPTION`)
 - `INDEX_RECURSIVE`
+- `INDEX_MAX_DEPTH`
 - `INDEX_INCLUDE_PATHEXT`
 - `INDEX_EXTENSIONS`
 - `DIR` blocks with:
   - `PATH` (supports `%VAR%` and `${VARS}`, e.g. `%APPDATA%\Microsoft\Windows\Start Menu\`; a relative path resolves against `DoRun.yaml`)
   - `INDEX_RECURSIVE`
+  - `INDEX_MAX_DEPTH`
   - `INDEX_INCLUDE_PATHEXT`
   - `INDEX_EXTENSIONS`
   - `INDEX_EXCLUDE_DIRS` (same expansion as `PATH`)
@@ -498,10 +500,38 @@ If no scan directories are configured, DoRun defaults to indexing:
 - `C:\Program Files`
 - `C:\Program Files (x86)`
 
-Default indexed file types are `.exe` and `.lnk`, with optional `PATHEXT` support.
-A `PATH` that does not resolve to a directory is skipped and reported in
+**The indexed file types have no default**: `INDEX_EXTENSIONS` must list every
+suffix DoRun should pick up (for example `.exe` and `.lnk`), or
+`INDEX_INCLUDE_PATHEXT: true` must be set to use the `PATHEXT` list. A single
+`DIR` block can replace that set for its own folder:
+
+```yaml
+INDEX_RECURSIVE: true
+# -1 = no limit, 0 = the directory itself only, 1 = one level below it, ...
+INDEX_MAX_DEPTH: 3
+INDEX_EXTENSIONS:
+  - .exe
+  - .lnk
+
+DIR:
+  - PATH: '%APPDATA%\Microsoft\Windows\Start Menu\'
+    # Start Menu shortcuts live several levels down; don't walk far.
+    INDEX_MAX_DEPTH: 4
+  - PATH: 'C:\Tools\bin'
+    # This folder holds scripts too; PATHEXT covers .cmd/.bat/.ps1.
+    INDEX_RECURSIVE: false
+    INDEX_INCLUDE_PATHEXT: true
+```
+
+`INDEX_MAX_DEPTH` only matters while `INDEX_RECURSIVE` is on; `0` is the same as
+turning recursion off, and the default `-1` means "walk as deep as the tree
+goes". Values are clamped to `-1..255`.
+
+A `PATH` that does not resolve to a directory, and a directory whose extension
+set ends up empty, are both skipped and reported in
 `%LOCALAPPDATA%\DoRun\scan-directories.log` (and in the hotkey debug log), so a
-typo is not mistaken for "the launcher stopped indexing that folder".
+typo or a forgotten `INDEX_EXTENSIONS` is not mistaken for "the launcher stopped
+indexing that folder".
 
 ### Scoopx cache (`SCOOPX`)
 

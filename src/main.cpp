@@ -310,6 +310,9 @@ struct ScanDirectoryConfig {
     std::unordered_set<std::wstring> extensions;
     std::vector<std::wstring> excludedDirectories;
     bool recursive = true;
+    // How many directory levels below `path` to descend. -1 = no limit, 0 = the
+    // directory itself only. Only meaningful together with `recursive`.
+    int maxDepth = -1;
 };
 
 struct AliasImportCache {
@@ -483,6 +486,12 @@ struct AppState {
     // once per config change instead of on every rescan.
     std::vector<std::wstring> unresolvedScanDirectories;
     std::vector<std::wstring> reportedUnresolvedScanDirectories;
+    // DIR entries with an empty extension set. INDEX_EXTENSIONS has no default
+    // any more, so a directory like that indexes nothing; it is reported for the
+    // same reason a missing DIR path is - otherwise it looks like the launcher
+    // quietly stopped indexing.
+    std::vector<std::wstring> scanDirectoriesWithoutExtensions;
+    std::vector<std::wstring> reportedScanDirectoriesWithoutExtensions;
     std::vector<LaunchItem> items;
     HistoryConfig historyConfig {};
     LauncherAppearanceConfig launcherAppearance {};
@@ -673,7 +682,7 @@ constexpr wchar_t kClipboardExcludeMonitorFormatName[] = L"ExcludeClipboardConte
 constexpr wchar_t kClipboardCanIncludeFormatName[] = L"CanIncludeInClipboardHistory";
 constexpr size_t kMaxDisplayedResults = 100;
 constexpr wchar_t kBuiltinCommandPrefix[] = L"builtin:";
-constexpr wchar_t kFilesystemCacheMagic[] = L"DoRunFilesystemCacheV1";
+constexpr wchar_t kFilesystemCacheMagic[] = L"DoRunFilesystemCacheV2";
 
 #ifndef DWMWA_WINDOW_CORNER_PREFERENCE
 #define DWMWA_WINDOW_CORNER_PREFERENCE 33
@@ -2683,7 +2692,8 @@ std::wstring BuildScanDirectorySignature() {
     for (const ScanDirectoryConfig& directory : g_state.scanDirectories) {
         std::vector<std::wstring> extensions(directory.extensions.begin(), directory.extensions.end());
         std::sort(extensions.begin(), extensions.end());
-        std::wstring part = directory.path + L"|" + (directory.recursive ? L"1" : L"0");
+        std::wstring part = directory.path + L"|" + (directory.recursive ? L"1" : L"0") +
+            L"|d" + std::to_wstring(directory.maxDepth);
         for (const std::wstring& extension : extensions) {
             part += L"|";
             part += extension;
@@ -4181,19 +4191,21 @@ std::unordered_set<std::wstring> BuildExecutableExtensions(bool includePathExt, 
 }
 
 std::unordered_set<std::wstring> LoadExecutableExtensions(const std::wstring& content) {
-    bool includePathExt = true;
+    // No implicit extension list: what DoRun indexes is exactly what
+    // INDEX_EXTENSIONS names, plus PATHEXT when INDEX_INCLUDE_PATHEXT is
+    // explicitly turned on. The old `.exe`/`.lnk` fallback meant a config that
+    // forgot the key silently indexed one set of files and not another; now an
+    // empty list indexes nothing and is reported as such.
+    bool includePathExt = false;
     if (!content.empty()) {
         if (const std::optional<bool> configured = ParseYamlBool(content, L"INDEX_INCLUDE_PATHEXT")) {
             includePathExt = *configured;
         }
     }
 
-    std::vector<std::wstring> configuredExtensions = content.empty()
+    const std::vector<std::wstring> configuredExtensions = content.empty()
         ? std::vector<std::wstring> {}
         : ParseYamlStringArray(content, L"INDEX_EXTENSIONS");
-    if (configuredExtensions.empty()) {
-        configuredExtensions = { L".exe", L".lnk" };
-    }
 
     return BuildExecutableExtensions(includePathExt, configuredExtensions);
 }
@@ -4209,9 +4221,14 @@ void EnsureDefaultDirectories() {
     };
 }
 
+// Kept next to the parser that clamps it: deep enough for any real tree, small
+// enough that a typo (INDEX_MAX_DEPTH: 999999999) cannot turn into a hang.
+constexpr int kMaxScanDepth = 255;
+
 void LoadScanDirectories(const std::wstring& content) {
     g_state.scanDirectories.clear();
     g_state.unresolvedScanDirectories.clear();
+    g_state.scanDirectoriesWithoutExtensions.clear();
     const std::unordered_set<std::wstring> globalExtensions = LoadExecutableExtensions(content);
     bool globalRecursive = true;
     if (!content.empty()) {
@@ -4219,10 +4236,17 @@ void LoadScanDirectories(const std::wstring& content) {
             globalRecursive = *configured;
         }
     }
+    int globalMaxDepth = -1;
+    if (!content.empty()) {
+        if (const std::optional<int> configured = ParseYamlInt(content, L"INDEX_MAX_DEPTH")) {
+            globalMaxDepth = std::clamp(*configured, -1, kMaxScanDepth);
+        }
+    }
 
     auto applyDefaults = [&](ScanDirectoryConfig& config) {
         config.extensions = globalExtensions;
         config.recursive = globalRecursive;
+        config.maxDepth = globalMaxDepth;
     };
 
     if (content.empty()) {
@@ -4230,73 +4254,90 @@ void LoadScanDirectories(const std::wstring& content) {
         for (ScanDirectoryConfig& directory : g_state.scanDirectories) {
             applyDefaults(directory);
         }
-        return;
-    }
-
-    // DIR entries are configured paths like any other: `%APPDATA%` and
-    // `${VARS}` have to expand, or a literal `%APPDATA%\...\Start Menu\` is
-    // never a directory and the whole block is skipped without a word. A relative
-    // PATH resolves against the config file, matching ALIASES.FILE.
-    const std::wstring configPath = FindConfigPath(kConfigFileName);
-    for (const std::wstring& block : ParseYamlSequenceMapBlocks(content, L"DIR")) {
-        const std::optional<std::wstring> path = ParseYamlString(block, L"PATH");
-        if (!path || path->empty()) {
-            continue;
-        }
-
-        ScanDirectoryConfig directory {};
-        directory.path = ResolveConfiguredPath(*path, configPath);
-        if (directory.path.empty()) {
-            directory.path = Trim(*path);
-        }
-        applyDefaults(directory);
-        if (const std::optional<bool> recursive = ParseYamlBool(block, L"INDEX_RECURSIVE")) {
-            directory.recursive = *recursive;
-        }
-        const std::vector<std::wstring> directoryExtensions = ParseYamlStringArray(block, L"INDEX_EXTENSIONS");
-        const std::optional<bool> includePathExt = ParseYamlBool(block, L"INDEX_INCLUDE_PATHEXT");
-        if (includePathExt || !directoryExtensions.empty()) {
-            std::vector<std::wstring> effectiveExtensions = directoryExtensions;
-            if (effectiveExtensions.empty()) {
-                effectiveExtensions = { L".exe", L".lnk" };
+    } else {
+        // DIR entries are configured paths like any other: `%APPDATA%` and
+        // `${VARS}` have to expand, or a literal `%APPDATA%\...\Start Menu\` is
+        // never a directory and the whole block is skipped without a word. A
+        // relative PATH resolves against the config file, matching ALIASES.FILE.
+        const std::wstring configPath = FindConfigPath(kConfigFileName);
+        for (const std::wstring& block : ParseYamlSequenceMapBlocks(content, L"DIR")) {
+            const std::optional<std::wstring> path = ParseYamlString(block, L"PATH");
+            if (!path || path->empty()) {
+                continue;
             }
-            directory.extensions = BuildExecutableExtensions(includePathExt.value_or(true), effectiveExtensions);
-        }
-        for (const std::wstring& excludedDirectory : ParseYamlStringArray(block, L"INDEX_EXCLUDE_DIRS")) {
-            const std::wstring expandedExcludedDirectory =
-                ExpandEnvironmentVariables(ExpandCommandVariables(excludedDirectory));
-            std::wstring normalizedExcludedDirectory = ResolveExcludedDirectoryPath(directory.path, expandedExcludedDirectory);
-            if (!normalizedExcludedDirectory.empty()) {
-                directory.excludedDirectories.push_back(std::move(normalizedExcludedDirectory));
-            }
-        }
-        // Remember directories that are missing so the scan can report them once.
-        // Skipping them silently is what made a broken PATH look like "the
-        // launcher stopped indexing the Start Menu".
-        std::error_code pathError;
-        if (!std::filesystem::is_directory(directory.path, pathError) || pathError) {
-            g_state.unresolvedScanDirectories.push_back(directory.path);
-        }
-        g_state.scanDirectories.push_back(std::move(directory));
-    }
 
-    if (g_state.scanDirectories.empty()) {
-        EnsureDefaultDirectories();
-        for (ScanDirectoryConfig& directory : g_state.scanDirectories) {
+            ScanDirectoryConfig directory {};
+            directory.path = ResolveConfiguredPath(*path, configPath);
+            if (directory.path.empty()) {
+                directory.path = Trim(*path);
+            }
             applyDefaults(directory);
+            if (const std::optional<bool> recursive = ParseYamlBool(block, L"INDEX_RECURSIVE")) {
+                directory.recursive = *recursive;
+            }
+            if (const std::optional<int> maxDepth = ParseYamlInt(block, L"INDEX_MAX_DEPTH")) {
+                directory.maxDepth = std::clamp(*maxDepth, -1, kMaxScanDepth);
+            }
+            // A DIR block that names its own extensions replaces the global list
+            // instead of extending it: this is the only way to give one folder
+            // (e.g. a Start Menu tree) a different set than the defaults, and it
+            // keeps "what is indexed here" readable in one place. PATHEXT is only
+            // added when the block asks for it.
+            const std::vector<std::wstring> directoryExtensions = ParseYamlStringArray(block, L"INDEX_EXTENSIONS");
+            const std::optional<bool> includePathExt = ParseYamlBool(block, L"INDEX_INCLUDE_PATHEXT");
+            if (includePathExt || !directoryExtensions.empty()) {
+                directory.extensions = BuildExecutableExtensions(includePathExt.value_or(false), directoryExtensions);
+            }
+            for (const std::wstring& excludedDirectory : ParseYamlStringArray(block, L"INDEX_EXCLUDE_DIRS")) {
+                const std::wstring expandedExcludedDirectory =
+                    ExpandEnvironmentVariables(ExpandCommandVariables(excludedDirectory));
+                std::wstring normalizedExcludedDirectory = ResolveExcludedDirectoryPath(directory.path, expandedExcludedDirectory);
+                if (!normalizedExcludedDirectory.empty()) {
+                    directory.excludedDirectories.push_back(std::move(normalizedExcludedDirectory));
+                }
+            }
+            // Remember directories that are missing so the scan can report them once.
+            // Skipping them silently is what made a broken PATH look like "the
+            // launcher stopped indexing the Start Menu".
+            std::error_code pathError;
+            if (!std::filesystem::is_directory(directory.path, pathError) || pathError) {
+                g_state.unresolvedScanDirectories.push_back(directory.path);
+            }
+            g_state.scanDirectories.push_back(std::move(directory));
+        }
+
+        if (g_state.scanDirectories.empty()) {
+            // A config that names no DIR still indexes the default places; their
+            // extensions, recursion and depth come from the global keys.
+            EnsureDefaultDirectories();
+            for (ScanDirectoryConfig& directory : g_state.scanDirectories) {
+                applyDefaults(directory);
+            }
         }
     }
 
-    // A DIR PATH that resolved to nothing used to be skipped in silence, which
-    // looked exactly like "the launcher stopped indexing the Start Menu". Report
+    for (const ScanDirectoryConfig& directory : g_state.scanDirectories) {
+        if (directory.extensions.empty()) {
+            g_state.scanDirectoriesWithoutExtensions.push_back(directory.path);
+        }
+    }
+
+    // Two ways a DIR can end up indexing nothing, both of which used to look
+    // like "the launcher stopped indexing": a PATH that is not a directory, and
+    // an empty extension list (INDEX_EXTENSIONS has no default any more). Report
     // each distinct set once: a rescan repeats the same list, a config fix
     // changes it, and the message then stops appearing.
-    if (g_state.unresolvedScanDirectories != g_state.reportedUnresolvedScanDirectories) {
-        const bool cleared = g_state.unresolvedScanDirectories.empty() &&
-            !g_state.reportedUnresolvedScanDirectories.empty();
+    auto reportScanProblem = [](const std::vector<std::wstring>& current,
+                                std::vector<std::wstring>& reported,
+                                std::wstring_view linePrefix,
+                                std::wstring_view clearedMessage) {
+        if (current == reported) {
+            return;
+        }
+        const bool cleared = current.empty() && !reported.empty();
         std::wstring outline;
-        for (const std::wstring& unresolvedPath : g_state.unresolvedScanDirectories) {
-            const std::wstring line = L"DIR path is not a directory, skipping: " + unresolvedPath;
+        for (const std::wstring& entry : current) {
+            const std::wstring line = std::wstring(linePrefix) + entry;
             AppendHotkeyDebugLog(line);
             outline += FormatLocalTimestampPrefix() + line + L"\n";
         }
@@ -4304,13 +4345,25 @@ void LoadScanDirectories(const std::wstring& content) {
             AppendUtf8TextFile(GetScanDirectoryNoticePath(), outline);
         }
         if (cleared) {
-            AppendHotkeyDebugLog(L"Every DIR path resolves to a directory again.");
+            AppendHotkeyDebugLog(clearedMessage);
             AppendUtf8TextFile(
                 GetScanDirectoryNoticePath(),
-                FormatLocalTimestampPrefix() + L"[cleared] every DIR path resolves again\n");
+                FormatLocalTimestampPrefix() + L"[cleared] " + std::wstring(clearedMessage) + L"\n");
         }
-        g_state.reportedUnresolvedScanDirectories = g_state.unresolvedScanDirectories;
-    }
+        reported = current;
+    };
+
+    reportScanProblem(
+        g_state.unresolvedScanDirectories,
+        g_state.reportedUnresolvedScanDirectories,
+        L"DIR path is not a directory, skipping: ",
+        L"Every DIR path resolves to a directory again.");
+    reportScanProblem(
+        g_state.scanDirectoriesWithoutExtensions,
+        g_state.reportedScanDirectoriesWithoutExtensions,
+        // The whole message, so the log explains itself when read later.
+        L"DIR has no extensions (add INDEX_EXTENSIONS, or INDEX_INCLUDE_PATHEXT: true), nothing will be indexed: ",
+        L"Every DIR path has an extension list again.");
 }
 
 bool OpenHistoryDatabase(sqlite3** database) {
@@ -10098,6 +10151,11 @@ void ScanFilesystemItems(std::vector<LaunchItem>& destination, std::unordered_se
 
     for (const ScanDirectoryConfig& directory : g_state.scanDirectories) {
         std::error_code error;
+        // An empty extension set can match nothing; walking the tree would only
+        // cost time. LoadScanDirectories already reported it once.
+        if (directory.extensions.empty()) {
+            continue;
+        }
         if (!std::filesystem::exists(directory.path, error)) {
             continue;
         }
@@ -10122,7 +10180,9 @@ void ScanFilesystemItems(std::vector<LaunchItem>& destination, std::unordered_se
             AppendFilesystemItemWithDedup(scannedItems, seen, std::move(item));
         };
 
-        if (!directory.recursive) {
+        // A depth limit of 0 means "this directory only", which is exactly the
+        // non-recursive walk; no need to build a recursive iterator for it.
+        if (!directory.recursive || directory.maxDepth == 0) {
             for (std::filesystem::directory_iterator it(directory.path, std::filesystem::directory_options::skip_permission_denied, error), end; it != end; it.increment(error)) {
                 if (error) {
                     error.clear();
@@ -10136,13 +10196,18 @@ void ScanFilesystemItems(std::vector<LaunchItem>& destination, std::unordered_se
             continue;
         }
 
+        // A recursive iterator reports the depth of the entry it is sitting on:
+        // 0 for a direct child of the root. Stopping at `maxDepth` therefore lets
+        // the entries at that depth be read while refusing to descend further.
+        const bool depthLimited = directory.maxDepth > 0;
         for (std::filesystem::recursive_directory_iterator it(directory.path, std::filesystem::directory_options::skip_permission_denied, error), end; it != end; it.increment(error)) {
             if (error) {
                 error.clear();
                 continue;
             }
             if (it->is_directory(error)) {
-                if (IsExcludedScanPath(directory, it->path())) {
+                if (IsExcludedScanPath(directory, it->path()) ||
+                    (depthLimited && it.depth() >= directory.maxDepth)) {
                     it.disable_recursion_pending();
                 }
                 continue;

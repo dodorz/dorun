@@ -179,8 +179,14 @@ HISTORY_RECENCY_ENABLED: 1
 HISTORY_FUZZY_ENABLED: 1
 
 # Global defaults for directory indexing.
-INDEX_INCLUDE_PATHEXT: true
+# There is no implicit extension list: a directory only indexes what
+# INDEX_EXTENSIONS names, plus PATHEXT when INDEX_INCLUDE_PATHEXT is true.
+INDEX_INCLUDE_PATHEXT: false
 INDEX_RECURSIVE: true
+# How many levels below each PATH to descend. -1 = no limit (default),
+# 0 = the directory itself only, 1 = one level below it, ... (clamped to -1..255).
+# Only used while INDEX_RECURSIVE is true.
+INDEX_MAX_DEPTH: -1
 INDEX_EXTENSIONS:
   - '.exe'
   - '.lnk'
@@ -188,6 +194,7 @@ INDEX_EXTENSIONS:
 # Each indexed directory is defined once and can override the globals above.
 # PATH accepts `%VAR%` and `${VARS}` (e.g. '%APPDATA%\Microsoft\Windows\Start Menu\');
 # a relative PATH resolves against this file. INDEX_EXCLUDE_DIRS expands the same way.
+# A DIR that names INDEX_EXTENSIONS replaces the global list for that folder.
 DIR:
   - PATH: 'C:\Windows\System32'
     INDEX_RECURSIVE: false
@@ -198,6 +205,8 @@ DIR:
       - '.exe'
       - '.lnk'
       - '.cmd'
+    # Program Files is deep; four levels find the usual <vendor>\<app>\<bin> layout.
+    INDEX_MAX_DEPTH: 4
     # Exclude subdirectories from this PATH. Relative entries are resolved under PATH.
     INDEX_EXCLUDE_DIRS:
       - 'WindowsApps'
