@@ -52,7 +52,8 @@ Type these in the launcher search box and press Enter:
 While the launcher is open, a configurable hotkey copies the command line of the currently selected result to the clipboard (runtime variables such as `${CMD}` and `${CWD}` are expanded, and alias arguments typed after the alias name in the search box are kept). The status line briefly shows what was copied.
 
 ```yaml
-# AutoHotkey-like syntax: ^ = Ctrl, ! = Alt, + = Shift, @ = Win.
+# The hotkey syntax is shared by every hotkey, including HOTKEY (see "Hotkeys"
+# under DoRun.yaml): ^ = Ctrl, ! = Alt, + = Shift, @ = Win.
 # Defaults to `^+c` when unset. Set to '' / 0 / none to disable.
 COPY_COMMAND_HOTKEY: '^+c'
 ```
@@ -78,7 +79,7 @@ Press the clipboard hotkey at any time to open a small floating window with the 
 
 ```yaml
 CLIPBOARD_HISTORY_ENABLED: true     # master switch for the feature
-CLIPBOARD_HOTKEY: '^`'              # AutoHotkey-like syntax, default is Ctrl+`
+CLIPBOARD_HOTKEY: '^`'              # same hotkey syntax, default is Ctrl+`
 CLIPBOARD_HISTORY_MAX_ROWS: 500     # how many entries to keep
 CLIPBOARD_VISIBLE_ITEM_COUNT: 12    # rows visible in the popup
 
@@ -298,7 +299,8 @@ FILE_SEARCH_REVEAL_COMMAND: 'explorer.exe /select,"${PATH}"'
 # FILE_SEARCH_REVEAL_COMMAND: 'C:\totalcmd\TOTALCMD64.EXE /O /T /L="${FILE_DIR}"'
 
 # Ctrl+F opens Everything's own window with the current query.
-# Same modifier syntax as Command.conf; empty or `none` disables it.
+# Same hotkey syntax as every other hotkey (see "Hotkeys"); empty or `none`
+# disables it.
 OPEN_IN_EVERYTHING_HOTKEY: '^f'
 
 # Start Everything in the background once if a query finds it unreachable.
@@ -354,6 +356,43 @@ DoRun uses two main config files:
 Built-in commands can open both files directly from the launcher.
 
 ## `DoRun.yaml`
+
+### Hotkeys
+
+Every hotkey in both config files is written with one syntax - `^` Ctrl, `!` Alt,
+`+` Shift, `@` Win, then a key name - whether it opens the launcher, copies a
+command line, walks the clipboard history, opens Everything, or launches a command
+from `Command.conf`:
+
+```yaml
+HOTKEY: '!space'                # open the launcher (the default)
+COPY_COMMAND_HOTKEY: '^+c'      # copy the selected command line
+CLIPBOARD_HOTKEY: '!`'          # clipboard history
+OPEN_IN_EVERYTHING_HOTKEY: '^f'
+```
+
+| Key | How it is written |
+|---|---|
+| Letters / digits | `^!c`, `@1` |
+| Function keys | `^F5`, `@F12` (F1-F24) |
+| Printable keys | ``!` ``, `^-`, `^-=`, `^,`, `^.`, `^/`, `^;`, `^'`, `^[`, `^]`, `^\` |
+| Named keys | `space`, `tab`, `enter`, `esc`, `up`, `down`, `left`, `right`, `home`, `end`, `pgup`, `pgdn`, `insert`, `delete`, `backspace`, `capslock`, `printscreen`, `scrolllock`, `pause`, `apps` |
+
+An empty value, `0` or `none` disables a hotkey; that does not apply to `HOTKEY`,
+which always has a value.
+
+Before this unification the launcher's own hotkey was a numeric pair. Those two
+keys are still read, but only when `HOTKEY` is absent, so an existing config keeps
+working - the equivalent of the default is:
+
+```yaml
+# Legacy. Prefer HOTKEY: '!space'.
+HOTKEY_MODIFIERS: 1   # 1 = Alt, 2 = Ctrl, 4 = Shift, 8 = Win (MOD_* bits)
+HOTKEY_VK: 32         # virtual-key code, 32 = Space
+```
+
+When both are present `HOTKEY` wins, and the hotkey debug log notes the old form
+once per load.
 
 ### Custom variables (`VARS`)
 
@@ -429,8 +468,9 @@ term_wrapper:"${TERMINAL}" ${CWD_FLAG} cmd /k "${CMD}"
 
 ### Supported settings
 
-- `HOTKEY_MODIFIERS`
-- `HOTKEY_VK`
+- `HOTKEY`
+- `HOTKEY_MODIFIERS` (legacy, superseded by `HOTKEY`)
+- `HOTKEY_VK` (legacy, superseded by `HOTKEY`)
 - `HOTKEY_DEBUG_LOG`
 - `COPY_COMMAND_HOTKEY`
 - `CONFIG_AUTO_RELOAD_SECONDS`

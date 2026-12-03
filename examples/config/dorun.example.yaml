@@ -2,18 +2,22 @@
 # Copy this file to DoRun.yaml and place it next to DoRun.exe,
 # or under %APPDATA%\DoRun\DoRun.yaml.
 
-# Launcher hotkey:
-# 1 = MOD_ALT
-# 2 = MOD_CONTROL
-# 4 = MOD_SHIFT
-# 8 = MOD_WIN
-HOTKEY_MODIFIERS: 1
-HOTKEY_VK: 32
+# Hotkeys all use one syntax: ^ = Ctrl, ! = Alt, + = Shift, @ = Win, followed by
+# a key name (a letter, a digit, F1..F24, a printable key like ` - = , . / ; ' [ ] \,
+# or a name: space, tab, enter, esc, up/down/left/right, home, end, pgup, pgdn,
+# insert, delete, backspace, capslock, printscreen, scrolllock, pause, apps).
+# The launcher's own hotkey; "!space" is the default.
+HOTKEY: '!space'
+# Legacy spelling of the same hotkey, still read when HOTKEY is absent:
+#   1 = MOD_ALT, 2 = MOD_CONTROL, 4 = MOD_SHIFT, 8 = MOD_WIN; HOTKEY_VK is a
+#   virtual-key code (32 = Space). Prefer HOTKEY above.
+#HOTKEY_MODIFIERS: 1
+#HOTKEY_VK: 32
 HOTKEY_DEBUG_LOG: false
 
 # Launcher-scoped hotkey that copies the selected result's command line to the
-# clipboard while the launcher is open. Same modifier syntax as Command.conf
-# hotkeys: ^ = Ctrl, ! = Alt, + = Shift, @ = Win.
+# clipboard while the launcher is open. Same syntax as every other hotkey
+# (HOTKEY above): ^ = Ctrl, ! = Alt, + = Shift, @ = Win.
 # Defaults to `^+c` when unset. Leave empty or set to `none` to disable.
 COPY_COMMAND_HOTKEY: '^+c'
 
@@ -27,7 +31,7 @@ CONFIG_AUTO_RELOAD_SECONDS: 0
 DIALOG_FOLLOW_FILE_MANAGER: true
 
 # Ditto-like clipboard history: text, rich text (RTF), images, and files.
-# The popup hotkey uses the same modifier syntax as Command.conf hotkeys
+# The popup hotkey uses the same syntax as every other hotkey
 # (^ = Ctrl, ! = Alt, + = Shift, @ = Win) and is global while DoRun runs.
 # Tapping the hotkey again steps the selection down; releasing its modifiers
 # pastes the selected entry. Shift+hotkey steps up (when Shift is not already

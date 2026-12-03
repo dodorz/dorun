@@ -3149,7 +3149,18 @@ void SetEnglishImeForWindow(HWND window) {
     ImmReleaseContext(window, inputContext);
 }
 
+// The launcher's own hotkey, written in the same "^!+@" syntax every other
+// hotkey in DoRun.yaml and Command.conf uses, so one format covers all of them.
+constexpr wchar_t kDefaultLauncherHotkey[] = L"!space";
+
 void EnsureDefaultHotkey() {
+    HotkeyConfig parsed {};
+    if (ParseManagedHotkeySpec(kDefaultLauncherHotkey, &parsed)) {
+        g_state.hotkey.modifiers = parsed.modifiers;
+        g_state.hotkey.vk = parsed.vk;
+        return;
+    }
+    // Unreachable with a literal spec; kept so the launcher always has a hotkey.
     g_state.hotkey.modifiers = MOD_ALT;
     g_state.hotkey.vk = VK_SPACE;
 }
@@ -3164,15 +3175,50 @@ void LoadHotkeyConfig() {
         return;
     }
 
-    if (const std::optional<UINT> modifiers = ParseYamlUInt(content, L"HOTKEY_MODIFIERS")) {
-        g_state.hotkey.modifiers = *modifiers;
+    // One syntax for every hotkey in the project: `^` Ctrl, `!` Alt, `+` Shift,
+    // `@` Win, then a key name - `!space`, `^!c`, `@F1`, `` !` ``. HOTKEY is the
+    // launcher's own hotkey; it used to be spelled as two numbers
+    // (HOTKEY_MODIFIERS + HOTKEY_VK), which are still read so an existing
+    // DoRun.yaml keeps working, but only when HOTKEY is absent or invalid.
+    bool configuredBySpec = false;
+    if (const std::optional<std::wstring> spec = ParseYamlString(content, L"HOTKEY")) {
+        const std::wstring trimmed = Trim(*spec);
+        if (!trimmed.empty()) {
+            HotkeyConfig parsed = g_state.hotkey;
+            if (ParseManagedHotkeySpec(trimmed, &parsed)) {
+                g_state.hotkey.modifiers = parsed.modifiers;
+                g_state.hotkey.vk = parsed.vk;
+                configuredBySpec = true;
+            }
+        }
     }
-    if (const std::optional<UINT> vk = ParseYamlUInt(content, L"HOTKEY_VK")) {
-        g_state.hotkey.vk = *vk;
+
+    std::optional<UINT> legacyModifiers;
+    std::optional<UINT> legacyVk;
+    if (!configuredBySpec) {
+        legacyModifiers = ParseYamlUInt(content, L"HOTKEY_MODIFIERS");
+        legacyVk = ParseYamlUInt(content, L"HOTKEY_VK");
+        if (legacyModifiers) {
+            g_state.hotkey.modifiers = *legacyModifiers;
+        }
+        if (legacyVk) {
+            g_state.hotkey.vk = *legacyVk;
+        }
     }
+
     if (const std::optional<bool> debugLoggingEnabled = ParseYamlBool(content, L"HOTKEY_DEBUG_LOG")) {
         g_state.hotkey.debugLoggingEnabled = *debugLoggingEnabled;
     }
+
+    // One line in the debug log instead of a dialog: the numbers still work, but
+    // they are the only place left where a hotkey is not a spec string.
+    if (legacyModifiers || legacyVk) {
+        AppendHotkeyDebugLog(L"HOTKEY_MODIFIERS/HOTKEY_VK are the old numeric form; use HOTKEY: '!space' instead");
+        if (g_state.hotkey.modifiers == MOD_ALT && g_state.hotkey.vk == VK_SPACE) {
+            AppendHotkeyDebugLog(L"HOTKEY: '!space' is the same hotkey as HOTKEY_MODIFIERS: 1 + HOTKEY_VK: 32");
+        }
+    }
+
     if (g_state.hotkey.vk == 0U) {
         g_state.hotkey.vk = VK_SPACE;
     }
