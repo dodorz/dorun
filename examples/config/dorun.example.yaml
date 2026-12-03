@@ -7,7 +7,7 @@
 # or a name: space, tab, enter, esc, up/down/left/right, home, end, pgup, pgdn,
 # insert, delete, backspace, capslock, printscreen, scrolllock, pause, apps).
 # The launcher's own hotkey; "!space" is the default.
-HOTKEY: '!space'
+HOTKEY: '^space'
 # Legacy spelling of the same hotkey, still read when HOTKEY is absent:
 #   1 = MOD_ALT, 2 = MOD_CONTROL, 4 = MOD_SHIFT, 8 = MOD_WIN; HOTKEY_VK is a
 #   virtual-key code (32 = Space). Prefer HOTKEY above.

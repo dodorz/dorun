@@ -3211,12 +3211,19 @@ void LoadHotkeyConfig() {
     }
 
     // One line in the debug log instead of a dialog: the numbers still work, but
-    // they are the only place left where a hotkey is not a spec string.
+    // they are the only place left where a hotkey is not a spec string. The
+    // suggestion is the exact equivalent, so migrating is a copy and paste.
     if (legacyModifiers || legacyVk) {
-        AppendHotkeyDebugLog(L"HOTKEY_MODIFIERS/HOTKEY_VK are the old numeric form; use HOTKEY: '!space' instead");
-        if (g_state.hotkey.modifiers == MOD_ALT && g_state.hotkey.vk == VK_SPACE) {
-            AppendHotkeyDebugLog(L"HOTKEY: '!space' is the same hotkey as HOTKEY_MODIFIERS: 1 + HOTKEY_VK: 32");
-        }
+        AppendHotkeyDebugLog(
+            L"HOTKEY_MODIFIERS/HOTKEY_VK are the old numeric form; use HOTKEY: '" +
+            FormatHotkeyConfig(g_state.hotkey) + L"' instead");
+    } else if (configuredBySpec &&
+               (ParseYamlUInt(content, L"HOTKEY_MODIFIERS") || ParseYamlUInt(content, L"HOTKEY_VK"))) {
+        // Silence here would look like the numeric keys stopped working for no
+        // reason; say why they have no effect.
+        AppendHotkeyDebugLog(
+            L"HOTKEY_MODIFIERS/HOTKEY_VK ignored: HOTKEY takes precedence ('" +
+            FormatHotkeyConfig(g_state.hotkey) + L"')");
     }
 
     if (g_state.hotkey.vk == 0U) {
