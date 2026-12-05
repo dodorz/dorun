@@ -222,6 +222,17 @@ enum class RunningProcessPolicy {
     QueueOnce,
 };
 
+// What DoRun does when an item it launched (and kept a handle to) exits.
+// Off is the default: a launcher must not resurrect what the user closed.
+enum class KeepAlivePolicy {
+    Off,
+    // Restart only when the process exited with a non-zero code. Closing a GUI
+    // window normally reports 0, so the user's own "close" stays closed.
+    CrashOnly,
+    // Restart on any exit, including the user closing it on purpose.
+    On,
+};
+
 enum class HotkeyBackend {
     RegisterHotKey,
     KeyboardHook,
@@ -246,6 +257,16 @@ struct LaunchItem {
     int showCommand = SW_SHOWNORMAL;
     DWORD priorityClass = NORMAL_PRIORITY_CLASS;
     RunningProcessPolicy runningProcessPolicy = RunningProcessPolicy::Launch;
+    // Keep-alive (see KeepAlivePolicy): watched from an item property block,
+    // so it also works for CRON, HOTKEY and STARTUP entries.
+    KeepAlivePolicy keepAlivePolicy = KeepAlivePolicy::Off;
+    // Seconds to wait after the exit before launching again. Doubles as the
+    // debounce that keeps a crashing command from spinning the machine.
+    int keepAliveDelaySeconds = 2;
+    // Restarts allowed inside keepAliveWindowSeconds; 0 means no limit.
+    int keepAliveMaxRestarts = 5;
+    // Length of the window the restart budget is counted in.
+    int keepAliveWindowSeconds = 600;
     ItemSourceKind sourceKind = ItemSourceKind::ScannedFile;
     std::wstring itemKey;
 };
@@ -265,6 +286,42 @@ struct CronTask {
     std::wstring lastRunMinuteKey;
     HANDLE runningProcess = nullptr;
     int queuedLaunchCount = 0;
+};
+
+// One watch: the worker thread owns the handles, and the owner can stop the
+// wait with the cancel event. A shared_ptr keeps the event alive until the
+// worker has actually left, so cancelling never frees a handle mid-wait.
+struct KeepAliveWatch {
+    // Duplicated process handle, closed by the worker.
+    HANDLE process = nullptr;
+    // Manual-reset event that ends the wait early (config reload, /kill, quit).
+    HANDLE cancel = nullptr;
+};
+
+// State of a keep-alive watchdog: the item is copied so a relaunch after a
+// config reload keeps using the values the process was started with.
+struct KeepAliveEntry {
+    LaunchItem item;
+    // Process id of the watch in flight. The watchdog holds no process handle on
+    // the UI thread: the worker thread owns its duplicated handle.
+    DWORD processId = 0;
+    // Tick (GetTickCount64) times of the restarts inside the budget window.
+    std::vector<ULONGLONG> restartTicks;
+    // When the scheduled relaunch is due; 0 means "not scheduled".
+    ULONGLONG relaunchDueTick = 0;
+    // The watch in flight; empty when nothing is being waited on. The sweep
+    // timer polls every entry, so no per-entry timer is needed.
+    std::shared_ptr<KeepAliveWatch> watch;
+    // The user stopped the process (see StopKeepAliveForImageName), so the
+    // watchdog must not bring it back.
+    bool stoppedByUser = false;
+};
+
+// Handed from the keep-alive worker thread to the UI thread.
+struct KeepAliveExitReport {
+    std::wstring itemKey;
+    DWORD processId = 0;
+    DWORD exitCode = 0;
 };
 
 struct ManagedHotkey {
@@ -523,6 +580,15 @@ struct AppState {
     bool fileSearchRetryAfterAutoStart = false;
     bool fileSearchDllFailureLogged = false;
     std::vector<CronTask> cronTasks;
+    // Items with keep_alive: crash_only / on, keyed by itemKey. Only the UI
+    // thread touches the vector; the worker threads only read the process
+    // handle they were handed.
+    std::vector<KeepAliveEntry> keepAliveEntries;
+    // The keep-alive timer polls every entry for a due relaunch; this flag only
+    // avoids re-arming it on every request.
+    bool keepAliveTimerArmed = false;
+    // keep_alive values that did not parse; reported once per distinct text.
+    std::vector<std::wstring> reportedKeepAliveProblems;
     std::vector<ManagedHotkey> managedHotkeys;
     std::vector<HotkeyRegistrationFailure> hotkeyRegistrationFailures;
     // aliasc diagnostics (e.g. an unparsable ShortcutMap) that still need to be
@@ -580,6 +646,9 @@ constexpr UINT kMessageSingletonReload = WM_APP + 5;
 constexpr UINT kMessageClipboardEditDone = WM_APP + 6;
 // Posted by the foreground WinEvent hook; wParam is the new foreground window.
 constexpr UINT kMessageForegroundChanged = WM_APP + 7;
+// Posted by the keep-alive worker once the watched process exited; lParam is a
+// heap-allocated KeepAliveExitReport that the UI thread takes ownership of.
+constexpr UINT kMessageKeepAliveExit = WM_APP + 8;
 constexpr ULONGLONG kDeferredRefreshIdleDelayMs = 2000;
 // File search: the launcher list mixes command items and Everything hits, so
 // the two kinds are told apart by the tag stored in LB_SETITEMDATA. Command
@@ -624,6 +693,19 @@ constexpr UINT_PTR kClipboardPasteTimerId = 10;
 constexpr UINT_PTR kConfigAutoReloadTimerId = 11;
 // Puts the original file name back into a dialog after it was navigated.
 constexpr UINT_PTR kDialogFollowRestoreTimerId = 12;
+// Fires the pending keep-alive relaunch after keep_alive_delay has passed.
+constexpr UINT_PTR kKeepAliveTimerId = 14;
+// Bounds for the keep_alive_* values. The delay cap keeps a misconfigured
+// "3000000" from parking a relaunch for a month, and the window cap keeps the
+// tick arithmetic inside ULONGLONG.
+constexpr int kKeepAliveMinDelaySeconds = 0;
+constexpr int kKeepAliveMaxDelaySeconds = 3600;
+constexpr int kKeepAliveMaxRestartCap = 1000;
+constexpr int kKeepAliveMaxWindowSeconds = 7 * 24 * 60 * 60;
+// Poll interval of the keep-alive timer. Any number of watches can be pending
+// at once, so one periodic timer sweeping the entries is simpler than one
+// timer per entry - and it bounds keep_alive_delay: 0 to half a second.
+constexpr UINT kKeepAliveTimerIntervalMs = 500;
 constexpr UINT kDialogFollowRestoreDelayMs = 300;
 // Upper bound for every message sent to another process's window, so a hung
 // dialog or file manager cannot freeze DoRun.
@@ -859,6 +941,18 @@ std::wstring FormatLocalTimestampPrefix();
 void ConfigureKeyboardHook();
 void ReloadAllConfiguration(bool hideLauncherOnSuccess);
 void AppendHotkeyDebugLog(std::wstring_view line);
+// Keep-alive: starts the watchdog for an item that has keep_alive enabled.
+void WatchKeepAlive(const LaunchItem& item, HANDLE process);
+void CancelKeepAliveEntry(KeepAliveEntry& entry);
+void StopKeepAliveForImageName(std::wstring_view imageName);
+void ClearKeepAliveEntries();
+void ReportKeepAliveProblems(const std::vector<std::wstring>& problems);
+void HandleKeepAliveExit(KeepAliveExitReport* report);
+void ScheduleKeepAliveRelaunch(const LaunchItem& item);
+void RunKeepAliveRelaunch();
+bool ShouldKeepAliveRestart(const KeepAliveEntry& entry, DWORD exitCode);
+KeepAliveEntry* FindKeepAliveEntry(const std::wstring& itemKey);
+std::wstring GetKeepAliveNoticePath();
 bool NotifyExistingInstanceAndExit();
 std::wstring QuoteCommandLineArgument(std::wstring_view argument);
 void UpdateLauncherBrushes();
@@ -873,7 +967,10 @@ bool LaunchProcessCommand(
     // PATH entry, and applying them here keeps the launch a plain CreateProcessW
     // instead of a shell round trip.
     const std::vector<std::pair<std::wstring, std::wstring>>* environmentVariables = nullptr,
-    const std::vector<std::wstring>* environmentPathPrefixes = nullptr);
+    const std::vector<std::wstring>* environmentPathPrefixes = nullptr,
+    // Called when keep_alive is enabled and the process had to be watched. The
+    // caller keeps the process alive by passing launchedProcess.
+    const LaunchItem* keepAliveItem = nullptr);
 
 std::wstring ExpandRuntimeVariables(std::wstring_view text, std::wstring_view cmd, std::wstring_view cwd);
 
@@ -4572,7 +4669,14 @@ std::wstring MakeInlineBatchFilePath() {
     return (directory / fileName).wstring();
 }
 
-bool LaunchInlineBatchScript(const LaunchItem& item, HANDLE* launchedProcess = nullptr, std::optional<int> showCommandOverride = std::nullopt) {
+// `watchKeepAlive` is false only on a keep-alive relaunch: that path installs
+// the new watch itself, and letting LaunchProcessCommand install a second one
+// for the same process would leave two threads waiting on the same item.
+bool LaunchInlineBatchScript(
+    const LaunchItem& item,
+    HANDLE* launchedProcess = nullptr,
+    std::optional<int> showCommandOverride = std::nullopt,
+    bool watchKeepAlive = true) {
     const std::wstring batchPath = MakeInlineBatchFilePath();
     const std::wstring rawCommand = item.commandLine;
     const std::wstring rawWorkingDir = item.workingDirectory;
@@ -4597,7 +4701,8 @@ bool LaunchInlineBatchScript(const LaunchItem& item, HANDLE* launchedProcess = n
         extraCreationFlags,
         launchedProcess,
         &item.environmentVariables,
-        &item.environmentPathPrefixes);
+        &item.environmentPathPrefixes,
+        watchKeepAlive ? &item : nullptr);
 }
 
 std::optional<UINT> ParseHotkeyVirtualKey(std::wstring_view text) {
@@ -5050,7 +5155,8 @@ bool LaunchProcessCommand(
     DWORD extraCreationFlags,
     HANDLE* launchedProcess,
     const std::vector<std::pair<std::wstring, std::wstring>>* environmentVariables,
-    const std::vector<std::wstring>* environmentPathPrefixes) {
+    const std::vector<std::wstring>* environmentPathPrefixes,
+    const LaunchItem* keepAliveItem) {
     if (launchedProcess != nullptr) {
         *launchedProcess = nullptr;
     }
@@ -5095,6 +5201,12 @@ bool LaunchProcessCommand(
         if (ShellExecuteExW(&executeInfo) == FALSE || reinterpret_cast<INT_PTR>(executeInfo.hInstApp) <= 32) {
             return false;
         }
+        if (keepAliveItem != nullptr && keepAliveItem->keepAlivePolicy != KeepAlivePolicy::Off &&
+            executeInfo.hProcess != nullptr) {
+            // ShellExecuteEx also hands out a process handle, so the
+            // watchdog path is identical here.
+            WatchKeepAlive(*keepAliveItem, executeInfo.hProcess);
+        }
         if (launchedProcess != nullptr) {
             *launchedProcess = executeInfo.hProcess;
         } else if (executeInfo.hProcess != nullptr) {
@@ -5104,12 +5216,352 @@ bool LaunchProcessCommand(
     }
 
     CloseHandle(processInfo.hThread);
+    if (keepAliveItem != nullptr && keepAliveItem->keepAlivePolicy != KeepAlivePolicy::Off) {
+        // The watchdog duplicates the handle for its own wait, so the caller
+        // keeps full ownership of its copy: an on_running policy can still
+        // track the process, and neither side closes the other's handle.
+        WatchKeepAlive(*keepAliveItem, processInfo.hProcess);
+    }
     if (launchedProcess != nullptr) {
         *launchedProcess = processInfo.hProcess;
     } else {
         CloseHandle(processInfo.hProcess);
     }
     return true;
+}
+
+std::wstring GetKeepAliveNoticePath() {
+    const std::wstring localAppDataDirectory = GetLocalAppDataDirectory();
+    if (localAppDataDirectory.empty()) {
+        return (std::filesystem::path(GetModuleDirectory()) / L"keep-alive.log").wstring();
+    }
+    return (std::filesystem::path(localAppDataDirectory) / L"keep-alive.log").wstring();
+}
+
+// Reports every keep_alive value that did not parse, once per distinct set, so
+// a config typo is visible after the fact instead of looking like a watchdog
+// that silently does nothing. Follows the DIR/INDEX_EXTENSIONS notice pattern.
+void ReportKeepAliveProblems(const std::vector<std::wstring>& problems) {
+    static std::vector<std::wstring> reported;
+    if (problems == reported) {
+        return;
+    }
+
+    const bool cleared = problems.empty() && !reported.empty();
+    std::wstring outline;
+    for (const std::wstring& problem : problems) {
+        const std::wstring line = L"[keep_alive] " + problem;
+        AppendHotkeyDebugLog(line);
+        outline += FormatLocalTimestampPrefix() + line + L"\n";
+    }
+    if (!outline.empty()) {
+        AppendUtf8TextFile(GetKeepAliveNoticePath(), outline);
+    }
+    if (cleared) {
+        AppendHotkeyDebugLog(L"[keep_alive] problems cleared.");
+        AppendUtf8TextFile(
+            GetKeepAliveNoticePath(),
+            FormatLocalTimestampPrefix() + L"[cleared] keep_alive problems cleared\n");
+    }
+    reported = problems;
+}
+
+bool ShouldKeepAliveRestart(const KeepAliveEntry& entry, DWORD exitCode) {
+    if (entry.stoppedByUser || entry.item.keepAlivePolicy == KeepAlivePolicy::Off) {
+        return false;
+    }
+    if (entry.item.keepAlivePolicy == KeepAlivePolicy::CrashOnly) {
+        // Closing a GUI window normally exits 0; only a non-zero exit counts as
+        // a crash. This is a heuristic, see the Command.conf notes.
+        return exitCode != 0;
+    }
+    return true;
+}
+
+// Drops the restarts that fell out of the budget window. Restart times are
+// appended in order, so a prefix is enough.
+void PruneKeepAliveRestarts(KeepAliveEntry* entry, ULONGLONG now) {
+    if (entry == nullptr) {
+        return;
+    }
+    const ULONGLONG windowMs = static_cast<ULONGLONG>(entry->item.keepAliveWindowSeconds) * 1000ULL;
+    const auto firstInside = std::upper_bound(
+        entry->restartTicks.begin(),
+        entry->restartTicks.end(),
+        now >= windowMs ? now - windowMs : 0ULL);
+    entry->restartTicks.erase(entry->restartTicks.begin(), firstInside);
+}
+
+// Ends the wait in flight without touching its handles: the worker still owns
+// them and closes them when it sees the cancel event. The stale exit report it
+// posts is dropped by the processId check in HandleKeepAliveExit.
+void CancelKeepAliveEntry(KeepAliveEntry& entry) {
+    if (entry.watch != nullptr && entry.watch->cancel != nullptr) {
+        SetEvent(entry.watch->cancel);
+    }
+    entry.watch.reset();
+    entry.processId = 0;
+    entry.relaunchDueTick = 0;
+}
+
+KeepAliveEntry* FindKeepAliveEntry(const std::wstring& itemKey) {
+    if (itemKey.empty()) {
+        return nullptr;
+    }
+    for (KeepAliveEntry& entry : g_state.keepAliveEntries) {
+        if (entry.item.itemKey == itemKey) {
+            return &entry;
+        }
+    }
+    return nullptr;
+}
+
+// Notes when the relaunch is due and makes sure the sweep timer is running.
+// Every entry carries its own due tick, so two crashes a second apart are both
+// honoured - a single pending slot would silently drop the second one.
+void ScheduleKeepAliveRelaunch(const LaunchItem& item) {
+    KeepAliveEntry* entry = FindKeepAliveEntry(item.itemKey);
+    if (entry == nullptr || entry->stoppedByUser || g_state.hostWindow == nullptr) {
+        return;
+    }
+    const ULONGLONG delay = static_cast<ULONGLONG>(item.keepAliveDelaySeconds) * 1000ULL;
+    entry->relaunchDueTick = GetTickCount64() + delay;
+    if (!g_state.keepAliveTimerArmed) {
+        SetTimer(g_state.hostWindow, kKeepAliveTimerId, kKeepAliveTimerIntervalMs, nullptr);
+        g_state.keepAliveTimerArmed = true;
+    }
+}
+
+void ClearKeepAliveEntries() {
+    if (g_state.hostWindow != nullptr) {
+        KillTimer(g_state.hostWindow, kKeepAliveTimerId);
+    }
+    g_state.keepAliveTimerArmed = false;
+    for (KeepAliveEntry& entry : g_state.keepAliveEntries) {
+        CancelKeepAliveEntry(entry);
+    }
+    g_state.keepAliveEntries.clear();
+}
+
+
+// Stops watching items whose command line names the image /kill is about to
+// taskkill: otherwise a crash_only watchdog would bring back the process the
+// user just asked to be rid of.
+void StopKeepAliveForImageName(std::wstring_view imageName) {
+    std::wstring name = Lowercase(Trim(imageName));
+    if (name.empty()) {
+        return;
+    }
+    if (name.ends_with(L".exe")) {
+        name.resize(name.size() - 4);
+    }
+    for (KeepAliveEntry& entry : g_state.keepAliveEntries) {
+        if (entry.item.normalizedCommandBaseName == name) {
+            entry.stoppedByUser = true;
+            AppendHotkeyDebugLog(L"keep_alive stopped by /kill: " + entry.item.name);
+        }
+    }
+}
+
+// Starts watching an item's process. The caller keeps ownership of the handle
+// it passed in; the watchdog duplicates it for its own wait, so a re-launch can
+// flow straight into WatchKeepAlive while an on_running policy keeps using the
+// original handle.
+void WatchKeepAlive(const LaunchItem& item, HANDLE process) {
+    if (process == nullptr || item.keepAlivePolicy == KeepAlivePolicy::Off) {
+        return;
+    }
+
+    const DWORD processId = GetProcessId(process);
+    if (processId == 0) {
+        return;
+    }
+
+    HANDLE watchedProcess = nullptr;
+    if (DuplicateHandle(
+            GetCurrentProcess(),
+            process,
+            GetCurrentProcess(),
+            &watchedProcess,
+            SYNCHRONIZE | PROCESS_QUERY_LIMITED_INFORMATION,
+            FALSE,
+            0) == FALSE) {
+        AppendHotkeyDebugLog(
+            L"keep_alive: DuplicateHandle failed for " + item.name + L", error " +
+            std::to_wstring(GetLastError()));
+        return;
+    }
+
+    HANDLE cancelEvent = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+    if (cancelEvent == nullptr) {
+        CloseHandle(watchedProcess);
+        return;
+    }
+
+    // FindKeepAliveEntry returns a pointer into the vector, so the entry is
+    // written through that pointer and never through a new back() reference:
+    // pushing a new entry can reallocate the vector.
+    KeepAliveEntry* entry = FindKeepAliveEntry(item.itemKey);
+    if (entry == nullptr) {
+        g_state.keepAliveEntries.push_back(KeepAliveEntry {});
+        entry = &g_state.keepAliveEntries.back();
+    } else {
+        entry->relaunchDueTick = 0;
+        entry->stoppedByUser = false;
+    }
+
+    entry->item = item;
+    entry->processId = processId;
+    entry->relaunchDueTick = 0;
+
+    // A previous watch of the same item (the process was launched again while
+    // the old one was still exiting) is ended here, not leaked.
+    if (entry->watch != nullptr && entry->watch->cancel != nullptr) {
+        SetEvent(entry->watch->cancel);
+    }
+
+    auto watch = std::make_shared<KeepAliveWatch>();
+    watch->process = watchedProcess;
+    watch->cancel = cancelEvent;
+    entry->watch = watch;
+
+    KeepAliveExitReport* report = new KeepAliveExitReport();
+    report->itemKey = item.itemKey;
+    report->processId = processId;
+
+    // Same shape as the Ctrl+E editor round trip: a worker waits on its own
+    // handle copy and posts the result back. It closes both handles when it
+    // leaves, and waits on the cancel event too so a reload or /kill does not
+    // leave a thread parked on a process that may run for days.
+    std::thread([report, watch]() {
+        HANDLE handles[2] = { watch->process, watch->cancel };
+        const DWORD waitResult = WaitForMultipleObjects(2, handles, FALSE, INFINITE);
+        DWORD exitCode = 0;
+        if (waitResult == WAIT_OBJECT_0 && GetExitCodeProcess(watch->process, &exitCode) == FALSE) {
+            exitCode = 0;
+        }
+        CloseHandle(watch->process);
+        CloseHandle(watch->cancel);
+        watch->process = nullptr;
+        watch->cancel = nullptr;
+        if (waitResult != WAIT_OBJECT_0) {
+            // Cancelled: nothing to report, and the entry it belonged to is
+            // already gone or re-pointed at another watch.
+            delete report;
+            return;
+        }
+        report->exitCode = exitCode;
+        PostMessageW(g_state.hostWindow, kMessageKeepAliveExit, 0, reinterpret_cast<LPARAM>(report));
+    }).detach();
+}
+
+void HandleKeepAliveExit(KeepAliveExitReport* report) {
+    std::unique_ptr<KeepAliveExitReport> owned(report);
+    if (!owned || g_state.hostWindow == nullptr) {
+        return;
+    }
+
+    KeepAliveEntry* entry = FindKeepAliveEntry(owned->itemKey);
+    if (entry == nullptr) {
+        // A config reload replaced the watch, or the entry was cancelled.
+        return;
+    }
+    // The watch for this process is finished: the worker already closed both of
+    // its handles, so only the bookkeeping is left. A stale report (cancelled
+    // watch, config reload) is dropped by the id check.
+    if (entry->processId != owned->processId) {
+        return;
+    }
+    entry->watch.reset();
+    entry->processId = 0;
+
+    if (!ShouldKeepAliveRestart(*entry, owned->exitCode)) {
+        AppendHotkeyDebugLog(
+            L"keep_alive: " + entry->item.name + L" exited with " + std::to_wstring(owned->exitCode) + L", not restarting");
+        return;
+    }
+
+    const ULONGLONG now = GetTickCount64();
+    PruneKeepAliveRestarts(entry, now);
+    if (entry->item.keepAliveMaxRestarts > 0 &&
+        static_cast<int>(entry->restartTicks.size()) >= entry->item.keepAliveMaxRestarts) {
+        AppendHotkeyDebugLog(
+            L"keep_alive: " + entry->item.name + L" hit the restart budget (" +
+            std::to_wstring(entry->item.keepAliveMaxRestarts) + L" in " +
+            std::to_wstring(entry->item.keepAliveWindowSeconds) + L"s), going quiet");
+        return;
+    }
+
+    AppendHotkeyDebugLog(
+        L"keep_alive: " + entry->item.name + L" exited with " + std::to_wstring(owned->exitCode) + L", restarting in " +
+        std::to_wstring(entry->item.keepAliveDelaySeconds) + L"s");
+    ScheduleKeepAliveRelaunch(entry->item);
+}
+
+// Launches the item again after keep_alive_delay. Called from the keep-alive
+// timer, on the UI thread. A relaunch changes g_state.keepAliveEntries through
+// WatchKeepAlive, so the sweep works on indices and re-checks the size instead
+// of holding an iterator a push_back could invalidate.
+void RunKeepAliveRelaunch() {
+    const ULONGLONG now = GetTickCount64();
+    for (size_t index = 0; index < g_state.keepAliveEntries.size(); ++index) {
+        KeepAliveEntry* entry = &g_state.keepAliveEntries[index];
+        if (entry->relaunchDueTick == 0 || now < entry->relaunchDueTick) {
+            continue;
+        }
+        entry->relaunchDueTick = 0;
+        if (entry->stoppedByUser || entry->item.keepAlivePolicy == KeepAlivePolicy::Off) {
+            continue;
+        }
+        if (entry->processId != 0) {
+            // Already running again (an on_running path won the race).
+            continue;
+        }
+
+        entry->restartTicks.push_back(now);
+
+        // Same command construction as the first launch, so ${CMD} / ${CWD}
+        // keep expanding to the values captured when the item was loaded.
+        HANDLE relaunchedProcess = nullptr;
+        bool launched = false;
+        if (entry->item.inlineBatchScript.empty()) {
+            const std::wstring rawCommand = entry->item.commandLine;
+            const std::wstring cmdText = ExpandRuntimeVariables(rawCommand, rawCommand, entry->item.workingDirectory);
+            const std::wstring cwdText = ExpandRuntimeVariables(entry->item.workingDirectory, rawCommand, entry->item.workingDirectory);
+            launched = LaunchProcessCommand(
+                cmdText,
+                cwdText,
+                entry->item.showCommand,
+                entry->item.priorityClass,
+                0,
+                &relaunchedProcess,
+                &entry->item.environmentVariables,
+                &entry->item.environmentPathPrefixes);
+        } else {
+            // watchKeepAlive = false: the relaunch installs the watch itself below.
+            launched = LaunchInlineBatchScript(entry->item, &relaunchedProcess, std::nullopt, false);
+        }
+
+        if (!launched || relaunchedProcess == nullptr) {
+            CloseHandle(relaunchedProcess);
+            AppendHotkeyDebugLog(L"keep_alive: relaunch failed for " + entry->item.name);
+            continue;
+        }
+
+        // The relaunch must not re-enter the watchdog through the launch helper:
+        // it is installed once, here, after the process exists.
+        AppendHotkeyDebugLog(L"keep_alive: relaunched " + entry->item.name);
+        // WatchKeepAlive finds the entry by itemKey and keeps its restartTicks,
+        // so the budget carries over the relaunch. The item is copied first
+        // because the call may push into the vector, which would otherwise
+        // invalidate `entry`.
+        const LaunchItem itemCopy = entry->item;
+        WatchKeepAlive(itemCopy, relaunchedProcess);
+        // The relaunched process still needs its caller's handle closed.
+        CloseHandle(relaunchedProcess);
+        // A push_back inside WatchKeepAlive may have reallocated the vector, so
+        // the loop re-reads keepAliveEntries.size() instead of holding iterators.
+    }
 }
 
 bool OpenPathWithConfiguredEditor(const std::wstring& path) {
@@ -8535,6 +8987,49 @@ std::optional<RunningProcessPolicy> ParseRunningProcessPolicy(std::wstring_view 
     return std::nullopt;
 }
 
+std::optional<KeepAlivePolicy> ParseKeepAlivePolicy(std::wstring_view text) {
+    const std::wstring value = Lowercase(Trim(text));
+    if (value.empty() || value == L"none" || value == L"off" || value == L"false" || value == L"0") {
+        return KeepAlivePolicy::Off;
+    }
+    if (value == L"crash_only" || value == L"crash") {
+        return KeepAlivePolicy::CrashOnly;
+    }
+    if (value == L"on" || value == L"always") {
+        return KeepAlivePolicy::On;
+    }
+    // No synonyms beyond the three groups above: "restart" would read like
+    // on_running: restart and silently mean something else.
+    return std::nullopt;
+}
+
+// Parses one of the keep_alive_* numbers and clamps it to a sane range. An
+// unparsable value is reported rather than silently ignored, because the user
+// believes the watchdog is configured at that point.
+bool ParseKeepAliveSeconds(std::wstring_view text, int minimum, int maximum, int* target, std::wstring_view keyName) {
+    const std::wstring value = Trim(text);
+    if (value.empty()) {
+        return true;
+    }
+    wchar_t* end = nullptr;
+    const long parsed = wcstol(value.c_str(), &end, 10);
+    if (end == value.c_str() || *end != L'\0') {
+        g_state.reportedKeepAliveProblems.push_back(
+            std::wstring(keyName) + L": not a number: '" + std::wstring(text) + L"'");
+        return false;
+    }
+    const long clamped = std::clamp(parsed, static_cast<long>(minimum), static_cast<long>(maximum));
+    if (clamped != parsed) {
+        g_state.reportedKeepAliveProblems.push_back(
+            std::wstring(keyName) + L": " + std::to_wstring(parsed) + L" is outside " +
+            std::to_wstring(minimum) + L".." + std::to_wstring(maximum) + L", using " + std::to_wstring(clamped));
+    }
+    if (target != nullptr) {
+        *target = static_cast<int>(clamped);
+    }
+    return true;
+}
+
 std::wstring DecodeCommandConfigValue(std::wstring_view value) {
     return ExpandCommandVariables(UnescapeCommandField(StripOuterQuotes(std::wstring(value))));
 }
@@ -8578,6 +9073,21 @@ void ApplyCommandProperty(LaunchItem& item, const std::wstring& key, const std::
         if (const std::optional<RunningProcessPolicy> policy = ParseRunningProcessPolicy(value)) {
             item.runningProcessPolicy = *policy;
         }
+    } else if (key == L"keep_alive") {
+        if (const std::optional<KeepAlivePolicy> policy = ParseKeepAlivePolicy(rawValue)) {
+            item.keepAlivePolicy = *policy;
+        } else {
+            // A typo must not look like a configured watchdog.
+            item.keepAlivePolicy = KeepAlivePolicy::Off;
+            g_state.reportedKeepAliveProblems.push_back(
+                L"keep_alive: unknown value '" + Trim(rawValue) + L"' (use none, crash_only or on)");
+        }
+    } else if (key == L"keep_alive_delay") {
+        ParseKeepAliveSeconds(value, kKeepAliveMinDelaySeconds, kKeepAliveMaxDelaySeconds, &item.keepAliveDelaySeconds, L"keep_alive_delay");
+    } else if (key == L"keep_alive_max") {
+        ParseKeepAliveSeconds(value, 0, kKeepAliveMaxRestartCap, &item.keepAliveMaxRestarts, L"keep_alive_max");
+    } else if (key == L"keep_alive_window") {
+        ParseKeepAliveSeconds(value, 1, kKeepAliveMaxWindowSeconds, &item.keepAliveWindowSeconds, L"keep_alive_window");
     }
 }
 
@@ -8945,7 +9455,10 @@ bool LaunchCronTask(CronTask& task) {
             task.item.showCommand,
             task.item.priorityClass,
             0,
-            launchedProcessTarget);
+            launchedProcessTarget,
+            &task.item.environmentVariables,
+            &task.item.environmentPathPrefixes,
+            &task.item);
     } else {
         launched = LaunchInlineBatchScript(task.item, launchedProcessTarget);
     }
@@ -8988,6 +9501,11 @@ void RequestCronTaskLaunch(CronTask& task) {
     } else if (task.item.runningProcessPolicy == RunningProcessPolicy::Skip) {
         return;
     } else if (task.item.runningProcessPolicy == RunningProcessPolicy::Restart) {
+        // An intentional restart must not be undone by a keep_alive watchdog:
+        // end the watch first, then let the fresh launch install a new one.
+        if (KeepAliveEntry* entry = FindKeepAliveEntry(task.item.itemKey)) {
+            CancelKeepAliveEntry(*entry);
+        }
         TerminateProcess(task.runningProcess, 1);
         WaitForSingleObject(task.runningProcess, kCronRestartTerminateWaitMs);
         CloseProcessHandle(&task.runningProcess);
@@ -9654,6 +10172,7 @@ void LoadScoopxCommandItems(bool appendToResultItems) {
 
 void LoadCommandItems(bool appendToResultItems = true) {
     g_state.commandItemsByName.clear();
+    g_state.reportedKeepAliveProblems.clear();
     LoadAliasCommandItems(appendToResultItems);
     LoadScoopxCommandItems(appendToResultItems);
 
@@ -9810,6 +10329,14 @@ void LoadCronTasks() {
                 }
             }
 
+            // Normalize before storing: /kill matches watches by
+            // normalizedCommandBaseName, and the keep-alive entry is keyed by
+            // itemKey.
+            PopulateSearchFields(task.item);
+            task.item.itemKey = BuildItemKey(
+                task.item.sourceKind,
+                BuildCommandIdentity(task.item),
+                task.item.workingDirectory);
             g_state.cronTasks.push_back(std::move(task));
         }
     }
@@ -9932,8 +10459,13 @@ void RunNamedGroup(const std::wstring& groupName) {
                 continue;
             }
 
+            // A group item can carry keep_alive too, and the watchdog keys
+            // entries by itemKey: both fields are needed before the launch.
+            PopulateSearchFields(item);
+            item.itemKey = BuildItemKey(item.sourceKind, BuildCommandIdentity(item), item.workingDirectory);
+
             if (item.inlineBatchScript.empty()) {
-                LaunchProcessCommand(item.commandLine, item.workingDirectory, item.showCommand, item.priorityClass);
+                LaunchProcessCommand(item.commandLine, item.workingDirectory, item.showCommand, item.priorityClass, 0, nullptr, &item.environmentVariables, &item.environmentPathPrefixes, &item);
             } else {
                 LaunchInlineBatchScript(item);
             }
@@ -11199,6 +11731,10 @@ void RecordSuccessfulLaunch(const LaunchItem& item) {
 }
 
 void ReloadAllConfiguration(bool hideLauncherOnSuccess) {
+    // A reload throws away the items the watchdogs were built from, so they stop
+    // here and only come back for entries that still ask for keep_alive. The
+    // children themselves keep running: DoRun never takes them down with it.
+    ClearKeepAliveEntries();
     LoadHotkeyConfig();
     AppendHotkeyDebugLog(L"Reloading configuration.");
     LoadHistoryConfig();
@@ -11243,6 +11779,7 @@ void ReloadAllConfiguration(bool hideLauncherOnSuccess) {
     ApplyFont(g_state.resultList, g_state.resultFont);
     ApplyFont(g_state.descriptionText, g_state.descriptionFont);
     LayoutLauncher();
+    ReportKeepAliveProblems(g_state.reportedKeepAliveProblems);
     // The reload may have changed CONFIG_AUTO_RELOAD_SECONDS.
     StartConfigAutoReloadTimer();
     RequestLauncherDataRefresh(true, true);
@@ -11350,7 +11887,9 @@ bool LaunchConfiguredItem(const LaunchItem& item, bool hideLauncherOnSuccess, st
               0,
               nullptr,
               &item.environmentVariables,
-              &item.environmentPathPrefixes)
+              &item.environmentPathPrefixes,
+              // LaunchConfiguredItem: a searched item can carry keep_alive too.
+              &item)
         : LaunchInlineBatchScript(item, nullptr, effectiveShowCommand);
     if (!launched) {
         return false;
@@ -11414,6 +11953,10 @@ bool LaunchBuiltinQueryCommand(std::wstring_view query) {
     if (!imageName.ends_with(L".exe")) {
         imageName += L".exe";
     }
+
+    // A keep_alive watchdog would otherwise resurrect exactly the process the
+    // user just asked to be rid of, so it stops before taskkill runs.
+    StopKeepAliveForImageName(imageName);
 
     std::wstring commandLine = L"%SystemRoot%\\System32\\taskkill.exe /im ";
     commandLine += QuoteCommandLineArgument(imageName);
@@ -13090,6 +13633,23 @@ LRESULT CALLBACK HostWindowProc(HWND window, UINT message, WPARAM wParam, LPARAM
             }
         }
     }
+    if (message == WM_TIMER && wParam == kKeepAliveTimerId) {
+        RunKeepAliveRelaunch();
+        // The sweep timer only runs while a relaunch is pending; disarming it
+        // while idle keeps DoRun from waking up twice a second for nothing.
+        bool anyPending = false;
+        for (const KeepAliveEntry& entry : g_state.keepAliveEntries) {
+            if (entry.relaunchDueTick != 0) {
+                anyPending = true;
+                break;
+            }
+        }
+        if (!anyPending) {
+            KillTimer(g_state.hostWindow, kKeepAliveTimerId);
+            g_state.keepAliveTimerArmed = false;
+        }
+        return 0;
+    }
     if (message == WM_TIMER && wParam == kCronTimerId) {
         RunCronTasks();
         return 0;
@@ -13139,6 +13699,10 @@ LRESULT CALLBACK HostWindowProc(HWND window, UINT message, WPARAM wParam, LPARAM
         if (lParam != 0) {
             GlobalDeleteAtom(static_cast<ATOM>(lParam));
         }
+        return 0;
+    }
+    if (message == kMessageKeepAliveExit) {
+        HandleKeepAliveExit(reinterpret_cast<KeepAliveExitReport*>(lParam));
         return 0;
     }
     if (message == kMessageForegroundChanged) {
@@ -13410,6 +13974,9 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int) {
         ConfigureDialogFollowHook();
         ApplyFileSearchConfig();
         ShowHotkeyRegistrationFailures();
+        // Cold start parses Command.conf directly instead of going through
+        // ReloadAllConfiguration, so the keep_alive problems need reporting here.
+        ReportKeepAliveProblems(g_state.reportedKeepAliveProblems);
         if (g_state.clipboardConfig.enabled) {
             LoadClipboardEntriesFromFile();
             StartClipboardPolling();
@@ -13443,6 +14010,10 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int) {
     UninstallKeyboardHook();
     UninstallDialogFollowHook();
     CloseCronTaskProcessHandles();
+    // DoRun is going away, but the processes it launched are not: the workers
+    // finish their waits and their reports are dropped with the process. That
+    // is deliberate - a launcher must not kill what it started.
+    ClearKeepAliveEntries();
     // Release the Everything SDK DLL (and its hidden reply window) before the
     // remaining UI objects are destroyed.
     ShutdownFileSearch();

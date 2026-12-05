@@ -24,6 +24,7 @@ Main capabilities:
 - `STARTUP` tasks that run when DoRun starts in startup mode.
 - Named groups that run via `DoRun.exe -run <group>` (e.g. `-run work`).
 - `CRON` tasks for scheduled launches.
+- Optional keep-alive (`keep_alive` in a command property block) that restarts an item after it exits.
 - Usage history stored in SQLite with ranking, decay, pruning, recency, and optional fuzzy matching.
 - Live config reload support for `DoRun.yaml` and `Command.conf`, with an optional periodic forced reload.
 
@@ -671,6 +672,7 @@ Commands support launch options such as:
 - show mode
 - priority class
 - running-process policy
+- keep-alive on exit
 - inline batch scripts
 
 Running-process policies include:
@@ -680,6 +682,44 @@ Running-process policies include:
 - restart existing process
 - queue launches
 - queue once
+
+### Keep-alive
+
+`keep_alive` makes DoRun restart an item after it exits. It is off by default
+and read from the same property block as the options above, so it works for
+`CRON`, `HOTKEY`, `STARTUP` and named-group entries alike:
+
+```conf
+0 * * * * "C:\Tool\Sync.exe":"C:\Tool" {
+  keep_alive: crash_only
+  keep_alive_delay: 5
+  keep_alive_max: 3
+  keep_alive_window: 600
+}
+```
+
+| Key | Values | Meaning |
+|---|---|---|
+| `keep_alive` | `none` (default), `off`, `false`, `0` | Do not watch the process |
+| | `crash_only`, `crash` | Restart only when the process exited non-zero |
+| | `on`, `always` | Restart no matter how the process ended |
+| `keep_alive_delay` | seconds, default 2 | Wait before the relaunch; also the anti-spin guard |
+| `keep_alive_max` | default 5, `0` = unlimited | Restarts allowed inside the window |
+| `keep_alive_window` | seconds, default 600 | Length of the budget window |
+
+Notes:
+
+- `crash_only` decides on the exit code. Closing a GUI window normally reports
+  0, so a window the user closed stays closed. A program that exits non-zero on
+  a normal shutdown is restarted anyway, so `on` is opt-in.
+- A failed first launch installs no watchdog: a command that cannot start is
+  never retried in a loop.
+- The watchdog relaunch bypasses the running-process policy; that policy still
+  governs what a scheduled trigger does.
+- DoRun quitting, `/reload` and `/kill <name>` all stop the watch. DoRun exiting
+  does not kill anything it launched.
+- An unparsable `keep_alive` value is reported in `%LOCALAPPDATA%\DoRun\keep-alive.log`
+  instead of silently leaving the watchdog off.
 
 ## Build
 
