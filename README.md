@@ -754,8 +754,7 @@ The build script:
 |---|---|---|---|
 | nothing (docs-only commit) | — | — | — |
 | `build` only | created automatically | — | — |
-| `patch` | created automatically | yes | — |
-| `minor` or `major` | created automatically | yes | yes |
+| `patch`, `minor` or `major` | created automatically | yes | yes |
 
 Concretely, the workflow:
 
@@ -767,9 +766,10 @@ Concretely, the workflow:
 - builds both binaries (static and dynamic) whenever a `major`, `minor`, or
   `patch` segment changed, and uploads them as
   `DoRun-<version>-windows-x64.zip` in the run's Artifacts section
-- publishes a GitHub Release only for a `major`/`minor` change, and only when
-  the tag is named exactly like `src/version.h` — a tag push is never released
-  under a different tag's name, and a build-only bump never creates a release
+- publishes a GitHub Release for any `major`, `minor`, or `patch` change, and
+  only when the tag is named exactly like `src/version.h` — a tag push is never
+  released under a different tag's name, and a build-only bump never creates a
+  release
 - always builds on an explicit tag push (even when the tag name disagrees with
   the header — the artifact then carries the header version), and on a manual
   run; a manual run with a version input always publishes, which is the repair
@@ -788,8 +788,9 @@ git push origin master
 ```
 
 The push tags `0.4.0.58`, builds both binaries, and — because `minor` changed —
-publishes the release. A `build`-only bump tags without building, and a
-`patch`-only bump builds the artifacts without a release.
+publishes the release. A `patch`-only bump publishes the same way, just inside
+the existing `major.minor` line, while a `build`-only bump is the only change
+that tags without building and without a release.
 
 ## Versioning
 
@@ -814,9 +815,9 @@ only published when the tag agrees with it.
 
 `major`, `minor`, and `patch` are changed **only on an explicit instruction**
 from the repository owner. Automatic or "opportunistic" version bumps by an
-assistant are limited to the `build` segment, because a `minor`/`major` bump is
-what makes CI publish a GitHub Release — an accidental bump would make a
-work-in-progress build public.
+assistant are limited to the `build` segment, because a `major`, `minor`, or
+`patch` bump is what makes CI publish a GitHub Release — an accidental bump
+would make a work-in-progress build public.
 
 `build` is a running counter: every version bump increments it by 1, and it
 is never reset. A higher segment resets only the segments between it and

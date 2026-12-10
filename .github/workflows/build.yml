@@ -68,11 +68,10 @@ jobs:
       #   * a master push that introduces a new version.h gets an automatic tag
       #     named after it (a docs-only commit leaves version.h alone, so such a
       #     push does nothing at all),
-      #   * a major, minor, or patch change builds both binaries and uploads them
-      #     as a workflow artifact,
-      #   * a major or minor change additionally publishes a GitHub Release, but
-      #     only when the tag that triggered the run (or the tag this run creates)
-      #     is named exactly like the header version,
+      #   * a major, minor, or patch change builds both binaries, uploads them as
+      #     a workflow artifact, and publishes a GitHub Release, but only when the
+      #     tag that triggered the run (or the tag this run creates) is named
+      #     exactly like the header version,
       #   * a build-only bump (same major.minor.patch) gets the tag and nothing
       #     else,
       #   * an explicit tag push always builds; it releases only when its name
@@ -270,11 +269,12 @@ jobs:
           }
 
           # Release rules: the artifacts must exist, the tag must point at this
-          # very commit, and only a major/minor change earns a release. A manual
-          # versioned run is the documented repair path and always publishes.
+          # very commit, and a major/minor/patch change earns a release. A
+          # build-only bump never does, and a manual versioned run is the
+          # documented repair path that always publishes.
           if ($isManualVersionedBuild) {
             $publishRelease = "true"
-          } elseif ($shouldBuild -eq "true" -and ($changedMajor -or $changedMinor)) {
+          } elseif ($shouldBuild -eq "true" -and $changedVersionedSegment) {
             if ($isBranchPush -and $autoTag -eq "true") {
               # This run creates the tag itself right after the gate.
               $publishRelease = "true"
@@ -284,7 +284,7 @@ jobs:
               Write-Host "Refusing to publish: no tag pointing at $headSha is named $numericVersion."
             }
           } elseif ($shouldBuild -eq "true") {
-            Write-Host "Patch-level change only: artifact is built, no release is published."
+            Write-Host "Build-only change: artifact is built, no release is published."
           }
 
           if ($publishRelease -eq "true") {
