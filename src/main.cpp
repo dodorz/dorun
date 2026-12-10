@@ -1634,6 +1634,13 @@ std::vector<std::wstring> ParseYamlSequenceMapBlocks(const std::wstring& content
 
     const std::vector<YamlLine> lines = ParseYamlLines(*block);
     std::wstring currentBlock;
+    // `- key: value` reports indent 0, but the key itself starts two columns in.
+    // Continuation lines keep that source indentation, so every key of the block
+    // besides the first one lands at column 2 and looks like a nested child to
+    // ParseYamlRawValue / ParseYamlStringArray, which only read column 0. Strip
+    // the offset the marker already consumed, or a DIR block silently ignores
+    // INDEX_EXTENSIONS, INDEX_RECURSIVE, INDEX_MAX_DEPTH and INDEX_EXCLUDE_DIRS.
+    int blockKeyIndent = 0;
     for (const YamlLine& line : lines) {
         if (line.indent == 0 && line.text.starts_with(L"- ")) {
             if (!currentBlock.empty()) {
@@ -1642,13 +1649,15 @@ std::vector<std::wstring> ParseYamlSequenceMapBlocks(const std::wstring& content
             }
             currentBlock += line.text.substr(2);
             currentBlock += L"\n";
+            blockKeyIndent = line.indent + 2;
             continue;
         }
 
         if (currentBlock.empty()) {
             continue;
         }
-        currentBlock.append(static_cast<size_t>(line.indent), L' ');
+        const int indent = (std::max)(0, line.indent - blockKeyIndent);
+        currentBlock.append(static_cast<size_t>(indent), L' ');
         currentBlock += line.text;
         currentBlock += L"\n";
     }
