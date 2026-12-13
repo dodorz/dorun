@@ -288,6 +288,20 @@ struct CronTask {
     int queuedLaunchCount = 0;
 };
 
+// One-off task scheduled with /at. Unlike a cron task it has no config block:
+// the queue is kept in at-tasks.txt and the task runs once, then disappears.
+struct AtTask {
+    int id = 0;
+    // Local wall-clock time the task is due, with second precision. The timer
+    // compares it against GetLocalTime(), so a DST change cannot shift a task
+    // that was scheduled for the next morning.
+    SYSTEMTIME dueTime {};
+    std::wstring commandLine;
+    // Working directory captured when the task was scheduled; empty means "the
+    // directory DoRun itself runs in".
+    std::wstring workingDirectory;
+};
+
 // One watch: the worker thread owns the handles, and the owner can stop the
 // wait with the cancel event. A shared_ptr keeps the event alive until the
 // worker has actually left, so cancelling never frees a handle mid-wait.
@@ -580,6 +594,11 @@ struct AppState {
     bool fileSearchRetryAfterAutoStart = false;
     bool fileSearchDllFailureLogged = false;
     std::vector<CronTask> cronTasks;
+    // One-off /at tasks, newest last. Persisted to at-tasks.txt so a scheduled
+    // command survives a DoRun restart; it still runs only while DoRun runs.
+    std::vector<AtTask> atTasks;
+    int atNextTaskId = 1;
+    bool atTimerArmed = false;
     // Items with keep_alive: crash_only / on, keyed by itemKey. Only the UI
     // thread touches the vector; the worker threads only read the process
     // handle they were handed.
@@ -695,6 +714,10 @@ constexpr UINT_PTR kConfigAutoReloadTimerId = 11;
 constexpr UINT_PTR kDialogFollowRestoreTimerId = 12;
 // Fires the pending keep-alive relaunch after keep_alive_delay has passed.
 constexpr UINT_PTR kKeepAliveTimerId = 14;
+// Sweeps the one-off /at queue. A one-second tick gives the second precision
+// /at accepts without waking up more often than cron already does.
+constexpr UINT_PTR kAtTimerId = 15;
+constexpr UINT kAtTimerIntervalMs = 1000;
 // Bounds for the keep_alive_* values. The delay cap keeps a misconfigured
 // "3000000" from parking a relaunch for a month, and the window cap keeps the
 // tick arithmetic inside ULONGLONG.
@@ -806,6 +829,8 @@ constexpr BuiltinCommandDefinition kBuiltinCommands[] = {
     { L"/cmdconfig", L"Open Command.conf", L"cmdconfig" },
     { L"/clipboard", L"Open clipboard history", L"clipboard" },
     { L"/find", L"Search files with Everything", L"find" },
+    { L"/at", L"Schedule a one-off task", L"at" },
+    { L"/atq", L"Show the one-off task queue", L"atq" },
 };
 
 void RebuildResultList();
@@ -813,6 +838,14 @@ void RequestResultListRebuild();
 void CancelDeferredRefresh();
 void RecordSearchInputActivity();
 void LoadCronTasks();
+void LoadAtQueue();
+void LoadAtQueueItems();
+void SaveAtQueue();
+void StartAtTimer();
+void StopAtTimer();
+void RunAtTasks();
+bool HandleAtCommand(std::wstring_view arguments);
+void RequestLauncherDataRefresh(bool refreshItems, bool refreshHistory);
 void LoadManagedHotkeys();
 void LoadCopyCommandHotkeyConfig();
 void LoadClipboardConfig();
@@ -10515,6 +10548,749 @@ void StartCronTimer() {
     }
 }
 
+// --- One-off /at tasks ----------------------------------------------------
+
+constexpr wchar_t kAtQueueFileName[] = L"at-tasks.txt";
+constexpr wchar_t kAtQueueMagic[] = L"DoRunAtQueueV1";
+constexpr ULONGLONG kAtTicksPerSecond = 10000000ULL;
+// Fields-as-UTC ticks of one whole calendar day. Every date arithmetic below
+// works in this space, so "tomorrow" keeps the same clock time even across a
+// daylight-saving change; only the relative "now + N" offsets care about
+// elapsed seconds, and for them the difference is a rounding-level detail.
+constexpr ULONGLONG kAtTicksPerDay = 86400ULL * kAtTicksPerSecond;
+// A single task cannot exceed this; keeps a stray paste out of the queue file.
+constexpr size_t kAtMaxCommandLength = 4096;
+// Sanity cap on "now + N": about a century. It keeps an absurd amount from
+// overflowing the tick arithmetic (amount * unit * 10,000,000).
+constexpr ULONGLONG kAtMaxRelativeSeconds = 100ULL * 366ULL * 86400ULL;
+
+struct AtTaskSpec {
+    SYSTEMTIME dueTime {};
+    std::wstring commandLine;
+};
+
+int AtDaysInMonth(int year, int month) {
+    static constexpr int kDays[12] = {31, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31};
+    if (month < 1 || month > 12) {
+        return 0;
+    }
+    if (month == 2) {
+        const bool leap = (year % 4 == 0 && year % 100 != 0) || year % 400 == 0;
+        return leap ? 29 : 28;
+    }
+    return kDays[month - 1];
+}
+
+// SYSTEMTIME -> FILETIME ticks with the local fields interpreted as if they
+// were UTC. Both sides of every comparison below use the same convention, so
+// ordering is preserved without needing a time-zone conversion.
+ULONGLONG AtEncodedTicks(const SYSTEMTIME& time) {
+    FILETIME fileTime {};
+    if (SystemTimeToFileTime(&time, &fileTime) == FALSE) {
+        return 0;
+    }
+    ULARGE_INTEGER value {};
+    value.LowPart = fileTime.dwLowDateTime;
+    value.HighPart = fileTime.dwHighDateTime;
+    return value.QuadPart;
+}
+
+bool AtSystemTimeFromTicks(ULONGLONG ticks, SYSTEMTIME* time) {
+    ULARGE_INTEGER value {};
+    value.QuadPart = ticks;
+    FILETIME fileTime {};
+    fileTime.dwLowDateTime = value.LowPart;
+    fileTime.dwHighDateTime = value.HighPart;
+    return FileTimeToSystemTime(&fileTime, time) != FALSE;
+}
+
+SYSTEMTIME AtAddDays(const SYSTEMTIME& base, int days) {
+    SYSTEMTIME result {};
+    if (AtEncodedTicks(base) == 0 ||
+        !AtSystemTimeFromTicks(AtEncodedTicks(base) + kAtTicksPerDay * static_cast<ULONGLONG>(days), &result)) {
+        return base;
+    }
+    return result;
+}
+
+// HH:MM or H:MM, optionally with seconds (HH:MM:SS). Returns seconds since
+// midnight so date arithmetic stays in one representation.
+bool ParseAtClockTime(std::wstring_view token, int* secondsOfDay) {
+    const std::wstring text = Trim(token);
+    std::vector<std::wstring> parts;
+    size_t start = 0;
+    while (true) {
+        const size_t separator = text.find(L':', start);
+        parts.push_back(text.substr(start, separator == std::wstring::npos ? std::wstring::npos : separator - start));
+        if (separator == std::wstring::npos) {
+            break;
+        }
+        start = separator + 1;
+    }
+    if (parts.size() < 2 || parts.size() > 3) {
+        return false;
+    }
+
+    int values[3] = {0, 0, 0};
+    for (size_t index = 0; index < parts.size(); ++index) {
+        const std::wstring& part = parts[index];
+        if (part.empty() || part.size() > 2 ||
+            !std::all_of(part.begin(), part.end(), [](wchar_t ch) { return ch >= L'0' && ch <= L'9'; })) {
+            return false;
+        }
+        const std::optional<int> value = ParseCronInteger(part);
+        if (!value) {
+            return false;
+        }
+        values[index] = *value;
+    }
+
+    const int hour = values[0];
+    const int minute = values[1];
+    const int second = values[2];
+    if (hour > 23 || minute > 59 || second > 59) {
+        return false;
+    }
+    *secondsOfDay = hour * 3600 + minute * 60 + second;
+    return true;
+}
+
+// YYYY-MM-DD (one- or two-digit month and day tolerated).
+bool ParseAtDate(std::wstring_view token, SYSTEMTIME* date) {
+    const std::wstring text = Trim(token);
+    const size_t firstDash = text.find(L'-');
+    if (firstDash == std::wstring::npos) {
+        return false;
+    }
+    const size_t secondDash = text.find(L'-', firstDash + 1);
+    if (secondDash == std::wstring::npos || text.find(L'-', secondDash + 1) != std::wstring::npos) {
+        return false;
+    }
+    const std::wstring yearText = text.substr(0, firstDash);
+    const std::wstring monthText = text.substr(firstDash + 1, secondDash - firstDash - 1);
+    const std::wstring dayText = text.substr(secondDash + 1);
+    if (yearText.size() != 4 || monthText.empty() || monthText.size() > 2 ||
+        dayText.empty() || dayText.size() > 2) {
+        return false;
+    }
+    const auto digitsOnly = [](const std::wstring& value) {
+        return !value.empty() &&
+            std::all_of(value.begin(), value.end(), [](wchar_t ch) { return ch >= L'0' && ch <= L'9'; });
+    };
+    if (!digitsOnly(yearText) || !digitsOnly(monthText) || !digitsOnly(dayText)) {
+        return false;
+    }
+
+    const std::optional<int> year = ParseCronInteger(yearText);
+    const std::optional<int> month = ParseCronInteger(monthText);
+    const std::optional<int> day = ParseCronInteger(dayText);
+    if (!year || !month || !day) {
+        return false;
+    }
+    if (*year < 1601 || *month < 1 || *month > 12 || *day < 1 || *day > AtDaysInMonth(*year, *month)) {
+        return false;
+    }
+
+    SYSTEMTIME parsed {};
+    parsed.wYear = static_cast<WORD>(*year);
+    parsed.wMonth = static_cast<WORD>(*month);
+    parsed.wDay = static_cast<WORD>(*day);
+    *date = parsed;
+    return true;
+}
+
+bool ParseAtTimeWord(std::wstring_view lowerToken, int* secondsOfDay) {
+    if (lowerToken == L"noon") {
+        *secondsOfDay = 12 * 3600;
+        return true;
+    }
+    if (lowerToken == L"midnight") {
+        *secondsOfDay = 0;
+        return true;
+    }
+    if (lowerToken == L"teatime") {
+        *secondsOfDay = 16 * 3600;
+        return true;
+    }
+    return false;
+}
+
+std::optional<ULONGLONG> AtUnitSeconds(std::wstring_view unit) {
+    const std::wstring lower = Lowercase(Trim(unit));
+    if (lower == L"second" || lower == L"seconds" || lower == L"sec" || lower == L"secs" || lower == L"s") {
+        return 1ULL;
+    }
+    if (lower == L"minute" || lower == L"minutes" || lower == L"min" || lower == L"mins" || lower == L"m") {
+        return 60ULL;
+    }
+    if (lower == L"hour" || lower == L"hours" || lower == L"h") {
+        return 3600ULL;
+    }
+    if (lower == L"day" || lower == L"days" || lower == L"d") {
+        return 86400ULL;
+    }
+    if (lower == L"week" || lower == L"weeks" || lower == L"w") {
+        return 7ULL * 86400ULL;
+    }
+    return std::nullopt;
+}
+
+// Splits the argument text into whitespace-delimited tokens while keeping the
+// rest untouched, so a quoted command survives verbatim.
+struct AtTokenReader {
+    std::wstring remaining;
+
+    bool Take(std::wstring* token) {
+        const std::wstring trimmed = Trim(remaining);
+        if (trimmed.empty()) {
+            remaining.clear();
+            return false;
+        }
+        size_t end = 0;
+        while (end < trimmed.size() && iswspace(trimmed[end]) == 0) {
+            ++end;
+        }
+        *token = trimmed.substr(0, end);
+        remaining = Trim(trimmed.substr(end));
+        return true;
+    }
+
+    bool Peek(std::wstring* token) const {
+        AtTokenReader copy = *this;
+        return copy.Take(token);
+    }
+};
+
+// A standalone "--" separates the time from the command, so a command that
+// starts like a date cannot be read as one.
+std::wstring StripAtCommandSeparator(const std::wstring& text) {
+    if (!text.starts_with(L"--")) {
+        return text;
+    }
+    if (text.size() == 2 || iswspace(text[2]) != 0) {
+        return Trim(text.substr(2));
+    }
+    return text;
+}
+
+bool FinishAtSpecification(const SYSTEMTIME& dueTime, std::wstring command, AtTaskSpec* spec, std::wstring* message) {
+    command = StripAtCommandSeparator(Trim(command));
+    if (command.empty()) {
+        *message = L"/at needs a command after the time, e.g. /at 14:30 notepad.exe.";
+        return false;
+    }
+    if (command.size() > kAtMaxCommandLength) {
+        *message = L"The /at command is limited to " + std::to_wstring(kAtMaxCommandLength) + L" characters.";
+        return false;
+    }
+    spec->dueTime = dueTime;
+    spec->commandLine = std::move(command);
+    return true;
+}
+
+bool ParseAtSpecification(std::wstring_view arguments, AtTaskSpec* spec, std::wstring* message) {
+    AtTokenReader reader { Trim(std::wstring(arguments)) };
+    std::wstring firstToken;
+    if (!reader.Peek(&firstToken)) {
+        *message = L"Use /at <time> <command>, e.g. /at 14:30 notepad.exe.";
+        return false;
+    }
+
+    SYSTEMTIME nowLocal {};
+    GetLocalTime(&nowLocal);
+    nowLocal.wMilliseconds = 0;
+    const ULONGLONG nowTicks = AtEncodedTicks(nowLocal);
+    if (nowTicks == 0) {
+        *message = L"Could not read the current local time.";
+        return false;
+    }
+
+    const std::wstring firstLower = Lowercase(firstToken);
+
+    // now | now + N unit
+    if (firstLower == L"now") {
+        reader.Take(&firstToken);
+        ULONGLONG deltaSeconds = 0;
+        std::wstring token;
+        if (reader.Peek(&token) && token == L"+") {
+            reader.Take(&token);
+            std::wstring amountText;
+            if (!reader.Take(&amountText)) {
+                *message = L"Use \"now + <number> <minutes|hours|days|weeks>\".";
+                return false;
+            }
+            size_t digits = 0;
+            while (digits < amountText.size() && amountText[digits] >= L'0' && amountText[digits] <= L'9') {
+                ++digits;
+            }
+            const std::optional<int> amount = digits == 0
+                ? std::nullopt
+                : ParseCronInteger(std::wstring_view(amountText).substr(0, digits));
+            if (!amount || *amount <= 0) {
+                *message = L"Use \"now + <number> <minutes|hours|days|weeks>\".";
+                return false;
+            }
+
+            std::optional<ULONGLONG> unit;
+            if (digits < amountText.size()) {
+                // "2h" / "30m": the unit is fused to the number.
+                unit = AtUnitSeconds(std::wstring_view(amountText).substr(digits));
+            } else {
+                std::wstring unitText;
+                if (!reader.Take(&unitText)) {
+                    *message = L"Use \"now + <number> <minutes|hours|days|weeks>\".";
+                    return false;
+                }
+                unit = AtUnitSeconds(unitText);
+            }
+            if (!unit) {
+                *message = L"Unknown unit. Use minutes, hours, days or weeks (m/h/d/w).";
+                return false;
+            }
+            deltaSeconds = static_cast<ULONGLONG>(*amount) * *unit;
+            if (deltaSeconds > kAtMaxRelativeSeconds) {
+                *message = L"That relative time is too far in the future.";
+                return false;
+            }
+        }
+
+        const ULONGLONG dueTicks = nowTicks + deltaSeconds * kAtTicksPerSecond;
+        SYSTEMTIME dueTime {};
+        if (!AtSystemTimeFromTicks(dueTicks, &dueTime)) {
+            *message = L"That relative time is out of range.";
+            return false;
+        }
+        return FinishAtSpecification(dueTime, reader.remaining, spec, message);
+    }
+
+    // A time and an optional date, in either order. The first token that is
+    // neither is where the command starts, so it stays in reader.remaining.
+    bool haveDate = false;
+    bool haveTime = false;
+    bool dateWord = false;
+    SYSTEMTIME datePart {};
+    int timeSeconds = 0;
+
+    std::wstring token;
+    while (reader.Peek(&token)) {
+        if (token == L"--") {
+            reader.Take(&token);
+            break;
+        }
+        const std::wstring lower = Lowercase(token);
+        bool handled = false;
+        if (!haveDate) {
+            if (ParseAtDate(token, &datePart)) {
+                haveDate = true;
+                handled = true;
+            } else if (lower == L"today" || lower == L"tomorrow") {
+                datePart = lower == L"tomorrow" ? AtAddDays(nowLocal, 1) : nowLocal;
+                datePart.wMilliseconds = 0;
+                haveDate = true;
+                dateWord = true;
+                handled = true;
+            }
+        }
+        if (!handled && !haveTime) {
+            if (ParseAtClockTime(token, &timeSeconds)) {
+                haveTime = true;
+                handled = true;
+            } else if (ParseAtTimeWord(lower, &timeSeconds)) {
+                haveTime = true;
+                handled = true;
+            }
+        }
+        if (!handled) {
+            break;
+        }
+        reader.Take(&token);
+    }
+
+    if (!haveDate && !haveTime) {
+        *message = L"Cannot read \"" + firstToken + L"\" as a time. Try 14:30, now + 2h, noon, midnight, teatime, tomorrow or YYYY-MM-DD.";
+        return false;
+    }
+
+    if (!haveTime) {
+        // A bare calendar date means midnight; a bare "today"/"tomorrow"
+        // means the current clock time (at's own reading of "tomorrow").
+        timeSeconds = dateWord ? (nowLocal.wHour * 3600 + nowLocal.wMinute * 60 + nowLocal.wSecond) : 0;
+    }
+    if (!haveDate) {
+        datePart = nowLocal;
+    }
+
+    SYSTEMTIME dueTime = datePart;
+    dueTime.wHour = static_cast<WORD>(timeSeconds / 3600);
+    dueTime.wMinute = static_cast<WORD>((timeSeconds % 3600) / 60);
+    dueTime.wSecond = static_cast<WORD>(timeSeconds % 60);
+    dueTime.wMilliseconds = 0;
+    ULONGLONG dueTicks = AtEncodedTicks(dueTime);
+    if (dueTicks == 0) {
+        *message = L"That date is not valid.";
+        return false;
+    }
+
+    if (!haveDate && dueTicks < nowTicks) {
+        // A clock time that already passed today is at's "same time tomorrow".
+        dueTicks += kAtTicksPerDay;
+        if (!AtSystemTimeFromTicks(dueTicks, &dueTime)) {
+            *message = L"That time is out of range.";
+            return false;
+        }
+    } else if (dueTicks < nowTicks) {
+        // An explicit date is taken literally; "today 09:00" typed at 10:00 is
+        // a mistake, and a bare past date has no sensible reading at all.
+        *message = L"That time is already in the past.";
+        return false;
+    }
+
+    return FinishAtSpecification(dueTime, reader.remaining, spec, message);
+}
+
+std::wstring FormatAtDueTime(const SYSTEMTIME& time, bool includeSeconds = false) {
+    wchar_t buffer[32] {};
+    if (includeSeconds) {
+        swprintf_s(
+            buffer,
+            L"%04u-%02u-%02u %02u:%02u:%02u",
+            time.wYear,
+            time.wMonth,
+            time.wDay,
+            time.wHour,
+            time.wMinute,
+            time.wSecond);
+    } else {
+        swprintf_s(
+            buffer,
+            L"%04u-%02u-%02u %02u:%02u",
+            time.wYear,
+            time.wMonth,
+            time.wDay,
+            time.wHour,
+            time.wMinute);
+    }
+    return buffer;
+}
+
+std::wstring FormatAtRelativeDelay(const SYSTEMTIME& due) {
+    SYSTEMTIME nowLocal {};
+    GetLocalTime(&nowLocal);
+    nowLocal.wMilliseconds = 0;
+    const ULONGLONG nowTicks = AtEncodedTicks(nowLocal);
+    const ULONGLONG dueTicks = AtEncodedTicks(due);
+    if (nowTicks == 0 || dueTicks == 0 || dueTicks <= nowTicks) {
+        return L"now";
+    }
+
+    ULONGLONG seconds = (dueTicks - nowTicks) / kAtTicksPerSecond;
+    const ULONGLONG days = seconds / 86400ULL;
+    seconds %= 86400ULL;
+    const ULONGLONG hours = seconds / 3600ULL;
+    seconds %= 3600ULL;
+    const ULONGLONG minutes = seconds / 60ULL;
+
+    std::wstring text;
+    const auto append = [&text](const std::wstring& part) {
+        if (!text.empty()) {
+            text += L' ';
+        }
+        text += part;
+    };
+    if (days > 0) {
+        append(std::to_wstring(days) + L"d");
+    }
+    if (hours > 0) {
+        append(std::to_wstring(hours) + L"h");
+    }
+    if (minutes > 0 && days == 0) {
+        append(std::to_wstring(minutes) + L"m");
+    }
+    if (text.empty()) {
+        text = L"under a minute";
+    }
+    return L"in " + text;
+}
+
+std::wstring GetAtQueuePath() {
+    const std::wstring localAppDataDirectory = GetLocalAppDataDirectory();
+    if (localAppDataDirectory.empty()) {
+        return (std::filesystem::path(GetModuleDirectory()) / kAtQueueFileName).wstring();
+    }
+    return (std::filesystem::path(localAppDataDirectory) / kAtQueueFileName).wstring();
+}
+
+void SaveAtQueue() {
+    std::wstring content = kAtQueueMagic;
+    content += L"\n";
+    for (const AtTask& task : g_state.atTasks) {
+        content += std::to_wstring(task.id);
+        content += L"\t";
+        content += FormatAtDueTime(task.dueTime, true);
+        content += L"\t";
+        content += EscapeCacheField(task.workingDirectory);
+        content += L"\t";
+        content += EscapeCacheField(task.commandLine);
+        content += L"\n";
+    }
+
+    const std::wstring path = GetAtQueuePath();
+    std::error_code error;
+    std::filesystem::create_directories(std::filesystem::path(path).parent_path(), error);
+    SaveUtf8TextFile(path, content);
+}
+
+void LoadAtQueue() {
+    g_state.atTasks.clear();
+    g_state.atNextTaskId = 1;
+
+    const std::wstring content = LoadUtf8TextFile(GetAtQueuePath());
+    if (content.empty()) {
+        return;
+    }
+
+    std::vector<std::wstring> lines;
+    for (size_t index = 0; index < content.size();) {
+        size_t end = content.find(L'\n', index);
+        if (end == std::wstring::npos) {
+            end = content.size();
+        }
+        std::wstring line = content.substr(index, end - index);
+        index = end + 1;
+        if (!line.empty() && line.back() == L'\r') {
+            line.pop_back();
+        }
+        lines.push_back(std::move(line));
+    }
+
+    const bool currentFormat = !lines.empty() && lines.front() == kAtQueueMagic;
+    const size_t firstLine = currentFormat ? 1 : 0;
+
+    for (size_t lineIndex = firstLine; lineIndex < lines.size(); ++lineIndex) {
+        const std::wstring& line = lines[lineIndex];
+        if (line.empty()) {
+            continue;
+        }
+
+        std::vector<std::wstring> fields;
+        std::wstring current;
+        bool escaped = false;
+        for (const wchar_t ch : line) {
+            if (!escaped && ch == L'\t') {
+                fields.push_back(std::move(current));
+                current.clear();
+                continue;
+            }
+            current.push_back(ch);
+            if (escaped) {
+                escaped = false;
+            } else if (ch == L'\\') {
+                escaped = true;
+            }
+        }
+        fields.push_back(std::move(current));
+        if (fields.size() < 4) {
+            continue;
+        }
+
+        const std::optional<int> id = ParseCronInteger(fields[0]);
+        if (!id || *id <= 0) {
+            continue;
+        }
+
+        // "YYYY-MM-DD HH:MM:SS": the date and the clock are re-read with the
+        // same parsers /at uses, so an edited file is validated the same way.
+        const std::wstring dueText = Trim(fields[1]);
+        const size_t space = dueText.find(L' ');
+        if (space == std::wstring::npos) {
+            continue;
+        }
+        SYSTEMTIME datePart {};
+        int timeSeconds = 0;
+        if (!ParseAtDate(dueText.substr(0, space), &datePart) ||
+            !ParseAtClockTime(dueText.substr(space + 1), &timeSeconds)) {
+            continue;
+        }
+
+        AtTask task {};
+        task.id = *id;
+        task.dueTime = datePart;
+        task.dueTime.wHour = static_cast<WORD>(timeSeconds / 3600);
+        task.dueTime.wMinute = static_cast<WORD>((timeSeconds % 3600) / 60);
+        task.dueTime.wSecond = static_cast<WORD>(timeSeconds % 60);
+        task.dueTime.wMilliseconds = 0;
+        task.workingDirectory = UnescapeCacheField(fields[2]);
+        task.commandLine = UnescapeCacheField(fields[3]);
+        if (task.commandLine.empty() || task.commandLine.size() > kAtMaxCommandLength) {
+            continue;
+        }
+        if (AtEncodedTicks(task.dueTime) == 0) {
+            continue;
+        }
+
+        g_state.atNextTaskId = std::max(g_state.atNextTaskId, task.id + 1);
+        g_state.atTasks.push_back(std::move(task));
+    }
+}
+
+void StartAtTimer() {
+    if (g_state.hostWindow == nullptr || g_state.atTasks.empty() || g_state.atTimerArmed) {
+        return;
+    }
+    SetTimer(g_state.hostWindow, kAtTimerId, kAtTimerIntervalMs, nullptr);
+    g_state.atTimerArmed = true;
+}
+
+void StopAtTimer() {
+    if (g_state.hostWindow != nullptr) {
+        KillTimer(g_state.hostWindow, kAtTimerId);
+    }
+    g_state.atTimerArmed = false;
+}
+
+// The one-off queue is the state; the timer only runs while something is due
+// later. A queued task launches through the same command path as every other
+// DoRun launch, so PATH lookup and the ShellExecute fallback behave alike.
+void RunAtTasks() {
+    if (g_state.atTasks.empty()) {
+        StopAtTimer();
+        return;
+    }
+
+    SYSTEMTIME nowLocal {};
+    GetLocalTime(&nowLocal);
+    nowLocal.wMilliseconds = 0;
+    const ULONGLONG nowTicks = AtEncodedTicks(nowLocal);
+
+    bool fired = false;
+    for (size_t index = 0; index < g_state.atTasks.size();) {
+        const AtTask& task = g_state.atTasks[index];
+        if (AtEncodedTicks(task.dueTime) > nowTicks) {
+            ++index;
+            continue;
+        }
+
+        // Copy before erasing: the launch needs the data that is about to go.
+        const AtTask dueTask = task;
+        using TaskDifference = std::vector<AtTask>::difference_type;
+        g_state.atTasks.erase(g_state.atTasks.begin() + static_cast<TaskDifference>(index));
+        fired = true;
+        LaunchProcessCommand(
+            dueTask.commandLine,
+            dueTask.workingDirectory,
+            SW_SHOWNORMAL,
+            NORMAL_PRIORITY_CLASS);
+    }
+
+    if (!fired) {
+        return;
+    }
+
+    AppendHotkeyDebugLog(
+        L"Ran one-off /at task(s); " + std::to_wstring(g_state.atTasks.size()) + L" left in the queue.");
+    SaveAtQueue();
+    if (g_state.atTasks.empty()) {
+        StopAtTimer();
+    }
+    RequestLauncherDataRefresh(true, false);
+}
+
+std::wstring GetAtUsageText() {
+    return L"Usage: /at <time> [--] <command>   "
+           L"time: HH:MM | now + 2h | noon | midnight | teatime | tomorrow | YYYY-MM-DD [HH:MM].   "
+           L"/atq lists the queue, /at -d <id> cancels a task.";
+}
+
+bool ShowAtQueue() {
+    if (g_state.atTasks.empty()) {
+        ShowCopyFeedback(L"No one-off tasks are scheduled.");
+        return true;
+    }
+    // The rows are built by LoadAtQueueItems() on the next item refresh. Asking
+    // for one now keeps a task added in this session from being missing.
+    RequestLauncherDataRefresh(true, false);
+    RequestResultListRebuild();
+    ShowCopyFeedback(
+        L"One-off tasks (" + std::to_wstring(g_state.atTasks.size()) + L"): /at -d <id> cancels one.");
+    return true;
+}
+
+bool HandleAtCommand(std::wstring_view arguments) {
+    const std::wstring trimmed = Trim(std::wstring(arguments));
+    if (trimmed.empty()) {
+        // Bare "/at": fall through to the builtin row, which puts "/at " into
+        // the box so the next keystroke is the time. GetAtUsageText() is the
+        // row's own description, so nothing has to be shown here.
+        return false;
+    }
+
+    AtTokenReader reader { trimmed };
+    std::wstring firstToken;
+    reader.Take(&firstToken);
+    const std::wstring firstLower = Lowercase(firstToken);
+
+    if (firstLower == L"-l" || firstLower == L"-q" || firstLower == L"list" || firstLower == L"--list") {
+        return ShowAtQueue();
+    }
+
+    if (firstLower == L"-d" || firstLower == L"-delete" || firstLower == L"-remove") {
+        std::wstring idText;
+        if (!reader.Take(&idText)) {
+            ShowCopyFeedback(L"Use /at -d <id>. /atq lists the task ids.");
+            return true;
+        }
+        const std::optional<int> id = ParseCronInteger(idText);
+        if (!id) {
+            ShowCopyFeedback(L"/at -d needs a task id, e.g. /at -d 3.");
+            return true;
+        }
+        for (size_t index = 0; index < g_state.atTasks.size(); ++index) {
+            if (g_state.atTasks[index].id != *id) {
+                continue;
+            }
+            using TaskDifference = std::vector<AtTask>::difference_type;
+            g_state.atTasks.erase(g_state.atTasks.begin() + static_cast<TaskDifference>(index));
+            AppendHotkeyDebugLog(L"Cancelled one-off /at task #" + std::to_wstring(*id) + L".");
+            SaveAtQueue();
+            if (g_state.atTasks.empty()) {
+                StopAtTimer();
+            }
+            RequestLauncherDataRefresh(true, false);
+            ShowCopyFeedback(L"Cancelled one-off task #" + std::to_wstring(*id) + L".");
+            return true;
+        }
+        ShowCopyFeedback(L"No one-off task #" + std::to_wstring(*id) + L". /atq lists the task ids.");
+        return true;
+    }
+
+    AtTaskSpec spec;
+    std::wstring message;
+    if (!ParseAtSpecification(trimmed, &spec, &message)) {
+        ShowCopyFeedback(std::move(message));
+        return true;
+    }
+
+    AtTask task {};
+    task.id = g_state.atNextTaskId++;
+    task.dueTime = spec.dueTime;
+    task.commandLine = std::move(spec.commandLine);
+    std::error_code error;
+    const std::filesystem::path workingDirectory = std::filesystem::current_path(error);
+    task.workingDirectory = error ? std::wstring() : workingDirectory.wstring();
+
+    g_state.atTasks.push_back(task);
+    SaveAtQueue();
+    StartAtTimer();
+    RequestLauncherDataRefresh(true, false);
+    AppendHotkeyDebugLog(
+        L"Scheduled one-off /at task #" + std::to_wstring(task.id) + L" for " +
+        FormatAtDueTime(task.dueTime, true) + L": " + task.commandLine);
+    ShowCopyFeedback(
+        L"Scheduled #" + std::to_wstring(task.id) + L" for " + FormatAtDueTime(task.dueTime) +
+        L" (" + FormatAtRelativeDelay(task.dueTime) + L").");
+    return true;
+}
+
 void StartConfigWatchTimer() {
     if (g_state.hostWindow != nullptr) {
         SetTimer(g_state.hostWindow, kConfigWatchTimerId, kConfigWatchTimerIntervalMs, nullptr);
@@ -10618,6 +11394,34 @@ void LoadBuiltinCommandItems() {
         item.name = std::wstring(command.name) + L" - " + command.description;
         item.commandLine = std::wstring(kBuiltinCommandPrefix) + command.token;
         item.description = command.description;
+        // /at is the one builtin that takes free-form arguments, so its preview
+        // line spells out every accepted time format instead of repeating the
+        // one-liner in the row name.
+        if (std::wstring_view(command.token) == L"at") {
+            item.description = GetAtUsageText();
+        }
+        item.sourceKind = ItemSourceKind::Synthetic;
+        PopulateSearchFields(item);
+        item.itemKey = BuildItemKey(item.sourceKind, item.commandLine, item.workingDirectory);
+        g_state.items.push_back(std::move(item));
+    }
+}
+
+// /atq rows. They are synthetic like the slash commands themselves, so the
+// normal launcher search stays free of them: only a query that starts with a
+// slash (i.e. /atq) lists them. The row name starts with "/atq" so typing /atq
+// matches every queued task, and its description says how to cancel it.
+void LoadAtQueueItems() {
+    for (const AtTask& task : g_state.atTasks) {
+        LaunchItem item {};
+        const std::wstring id = std::to_wstring(task.id);
+        item.name = L"/atq #" + id + L"  " + FormatAtDueTime(task.dueTime) + L"  " + task.commandLine;
+        item.description =
+            L"One-off task #" + id + L", due " + FormatAtDueTime(task.dueTime) +
+            L" (" + FormatAtRelativeDelay(task.dueTime) + L"). Delete it with /at -d " + id + L".";
+        // Never launched as a command: Enter on /atq is handled by
+        // HandleAtCommand before the selected row is ever used.
+        item.commandLine = L"builtin:at-task:" + id;
         item.sourceKind = ItemSourceKind::Synthetic;
         PopulateSearchFields(item);
         item.itemKey = BuildItemKey(item.sourceKind, item.commandLine, item.workingDirectory);
@@ -10851,6 +11655,7 @@ bool ReloadItems(bool allowFilesystemCache) {
     LoadCronTasks();
     const bool loadedFilesystemCache = LoadFilesystemItems(allowFilesystemCache);
     LoadBuiltinCommandItems();
+    LoadAtQueueItems();
     return loadedFilesystemCache;
 }
 
@@ -11563,6 +12368,19 @@ void RebuildResultList() {
             if (acceptsTrailingArguments && !normalizedTokens.empty() &&
                 Lowercase(item.name) == normalizedTokens.front()) {
                 matchScore = 100;
+            } else if (builtinQuery && item.sourceKind == ItemSourceKind::Synthetic &&
+                       std::wstring_view(item.commandLine).starts_with(kBuiltinCommandPrefix)) {
+                // A slash command keeps its row while its arguments are typed:
+                // the enter handler reads them from the box, so "/at 14:30
+                // notepad" must still show (and rank) the /at row. The token is
+                // compared with a space so /atq does not keep /at visible.
+                const size_t prefixLength = std::wstring_view(kBuiltinCommandPrefix).size();
+                const std::wstring token = L"/" + Lowercase(std::wstring_view(item.commandLine).substr(prefixLength));
+                if (normalizedQuery == token || normalizedQuery.starts_with(token + L" ")) {
+                    matchScore = 100;
+                } else {
+                    continue;
+                }
             } else {
                 continue;
             }
@@ -11857,6 +12675,22 @@ bool LaunchConfiguredItem(const LaunchItem& item, bool hideLauncherOnSuccess, st
             KillTimer(g_state.launcherWindow, kSearchDebounceTimerId);
             RequestResultListRebuild();
             return true;
+        } else if (command == L"builtin:at") {
+            // Enter on the bare /at row leaves "/at " in the box with the caret
+            // behind it, so the next keystroke is the time (same idea as /find).
+            const std::wstring atPrefix = L"/at ";
+            SetWindowTextW(g_state.searchEdit, atPrefix.c_str());
+            SendMessageW(
+                g_state.searchEdit,
+                EM_SETSEL,
+                static_cast<WPARAM>(atPrefix.size()),
+                static_cast<LPARAM>(atPrefix.size()));
+            KillTimer(g_state.launcherWindow, kSearchDebounceTimerId);
+            RequestResultListRebuild();
+            return true;
+        } else if (command == L"builtin:atq") {
+            ShowAtQueue();
+            return true;
         }
 
         if (success && hideLauncherOnSuccess) {
@@ -11925,6 +12759,14 @@ bool LaunchBuiltinQueryCommand(std::wstring_view query) {
     const size_t commandEnd = commandText.find_first_of(L" \t");
     const std::wstring commandName = Lowercase(commandText.substr(0, commandEnd));
     const std::wstring arguments = commandEnd == std::wstring::npos ? L"" : Trim(commandText.substr(commandEnd + 1));
+
+    if (commandName == L"at") {
+        return HandleAtCommand(arguments);
+    }
+
+    if (commandName == L"atq") {
+        return ShowAtQueue();
+    }
 
     if (commandName == L"find") {
         if (!g_state.fileSearchConfig.enabled) {
@@ -13663,6 +14505,10 @@ LRESULT CALLBACK HostWindowProc(HWND window, UINT message, WPARAM wParam, LPARAM
         RunCronTasks();
         return 0;
     }
+    if (message == WM_TIMER && wParam == kAtTimerId) {
+        RunAtTasks();
+        return 0;
+    }
     if (message == WM_TIMER && wParam == kClipboardPollTimerId) {
         PollClipboardForChanges();
         return 0;
@@ -13950,6 +14796,9 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int) {
     LoadCommandVariables();
     LoadCommandItems(false);
     LoadCronTasks();
+    // One-off /at tasks are not config: they persist in their own queue file and
+    // are loaded once, not on every config reload.
+    LoadAtQueue();
     LoadManagedHotkeys();
     LoadCopyCommandHotkeyConfig();
     LoadClipboardConfig();
@@ -13995,6 +14844,9 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int) {
         }
         RunCronTasks();
         StartCronTimer();
+        // A queue loaded from at-tasks.txt may already hold a due task; the first
+        // tick one second from now runs it (the entry is simply overdue).
+        StartAtTimer();
         StartConfigWatchTimer();
         StartConfigAutoReloadTimer();
         RequestLauncherDataRefresh(true, true);

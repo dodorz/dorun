@@ -24,6 +24,7 @@ Main capabilities:
 - `STARTUP` tasks that run when DoRun starts in startup mode.
 - Named groups that run via `DoRun.exe -run <group>` (e.g. `-run work`).
 - `CRON` tasks for scheduled launches.
+- One-off `/at` tasks ("run this once at 14:30") with an `/atq` queue view and `/at -d` cancellation.
 - Optional keep-alive (`keep_alive` in a command property block) that restarts an item after it exits.
 - Usage history stored in SQLite with ranking, decay, pruning, recency, and optional fuzzy matching.
 - Live config reload support for `DoRun.yaml` and `Command.conf`, with an optional periodic forced reload.
@@ -47,6 +48,49 @@ Type these in the launcher search box and press Enter:
 | `/config` | Open `DoRun.yaml` with `EDITOR` |
 | `/cmdconfig` | Open `Command.conf` with `EDITOR` |
 | `/clipboard` | Open the clipboard history window |
+| `/at <time> <command>` | Schedule a one-off task |
+| `/atq` | Show the one-off task queue |
+| `/at -d <id>` | Cancel a one-off task |
+
+### One-off tasks (`/at`)
+
+`/at` is a small `at`-style scheduler: it runs one command once, at a time
+you name, and then forgets it. The queue lives in
+`%LOCALAPPDATA%\DoRun\at-tasks.txt`, so a task survives a DoRun restart; the
+command itself only runs while DoRun is running.
+
+```text
+/at <time> [--] <command>
+/atq
+/at -d <id>
+```
+
+Accepted time formats:
+
+| Form | Example | Meaning |
+|---|---|---|
+| `HH:MM` | `/at 14:30 notepad.exe` | today at 14:30, or tomorrow if 14:30 already passed |
+| `YYYY-MM-DD` | `/at 2030-01-02 backup.cmd` | midnight (00:00) on that date |
+| `HH:MM YYYY-MM-DD` | `/at 14:30 2030-01-02 backup.cmd` | that date at that time (the date and time may also be typed in the opposite order) |
+| `now + N unit` | `/at now + 2 hours notepad.exe` | relative to now; `minutes`, `hours`, `days`, `weeks`, or the short forms `m`, `h`, `d`, `w` (also fused, e.g. `2h`) |
+| `noon` / `midnight` / `teatime` | `/at noon notepad.exe` | 12:00 / 00:00 / 16:00, tomorrow if already past |
+| `tomorrow` | `/at tomorrow notepad.exe` | the same clock time tomorrow; a time may follow it (`tomorrow 9:00`) |
+
+Details:
+
+- The command is everything after the time, taken verbatim (quotes are kept).
+  Use a standalone `--` to make the split explicit when the command itself
+  starts like a date or a clock time, e.g.
+  `/at 14:30 -- 2025-01-01-report.exe`.
+- The command launches exactly like any other DoRun command, i.e. through
+  `CreateProcess` with a `ShellExecute` fallback. A shell built-in therefore
+  needs `cmd /d /c`, e.g. `/at 09:00 cmd /d /c "dir > C:\log.txt"`.
+- A time that already passed today is read as "the same time tomorrow".
+  An explicit date that is in the past is rejected instead.
+- `/atq` lists the queued tasks (each row shows its id, due time, and
+  command); `/at -d 3` cancels task `3`. `/at -l` is an alias for `/atq`.
+- DoRun schedules with the local wall clock, so "tomorrow at 09:00" stays
+  09:00 across a daylight-saving change.
 
 ### Copying a command line
 
