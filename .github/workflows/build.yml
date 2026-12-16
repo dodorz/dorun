@@ -2,13 +2,15 @@ name: Build
 
 on:
   push:
+    branches:
+      - master
     tags:
       - 'v*.*.*.*'
       - '*.*.*.*'
   workflow_dispatch:
     inputs:
       version:
-        description: Optional version tag, with or without leading v
+        description: Optional version tag, with or without leading v. Leave empty for a dev build.
         required: false
         type: string
 
@@ -26,71 +28,317 @@ jobs:
         with:
           fetch-depth: 0
 
+      # A manual run on a branch would build master while claiming a tag's
+      # version, so fetch the tags and check out the requested tag first.
+      - name: Checkout requested release tag
+        if: github.event_name == 'workflow_dispatch' && github.event.inputs.version != ''
+        shell: pwsh
+        env:
+          MANUAL_VERSION: ${{ github.event.inputs.version }}
+        run: |
+          $ErrorActionPreference = "Stop"
+          $raw = $env:MANUAL_VERSION.Trim()
+          $numeric = $raw -replace '^v', ''
+
+          git fetch --tags --force origin
+          if ($LASTEXITCODE -ne 0) {
+            throw "Cannot fetch tags from origin."
+          }
+
+          $tag = ""
+          foreach ($candidate in @("v$numeric", $numeric)) {
+            git rev-parse --verify --quiet "refs/tags/${candidate}^{commit}" *> $null
+            if ($LASTEXITCODE -eq 0) {
+              $tag = $candidate
+              break
+            }
+          }
+          if (-not $tag) {
+            throw "Tag $numeric does not exist on origin (checked v$numeric and $numeric)."
+          }
+
+          git checkout --force "refs/tags/$tag"
+          if ($LASTEXITCODE -ne 0) {
+            throw "Cannot check out tag $tag."
+          }
+          Write-Host "Checked out tag $tag"
+
+      # Version policy. src/version.h is the only input: the four segments map to
+      # major, minor, patch, build (in that order).
+      #   * a master push that introduces a new version.h gets an automatic tag
+      #     named after it (a docs-only commit leaves version.h alone, so such a
+      #     push does nothing at all),
+      #   * a major, minor, or patch change builds both binaries, uploads them as
+      #     a workflow artifact, and publishes a GitHub Release, but only when the
+      #     tag that triggered the run (or the tag this run creates) is named
+      #     exactly like the header version,
+      #   * a build-only bump (same major.minor.patch) gets the tag and nothing
+      #     else,
+      #   * an explicit tag push always builds; it releases only when its name
+      #     matches the header, and never under a different tag's name,
+      #   * a manual run with a version is the repair path: it always builds and
+      #     always publishes (softprops replaces the existing assets),
+      #   * a manual run without a version is a dev build (artifact only).
+      # Tags pushed with GITHUB_TOKEN do not start another run, so each version is
+      # built exactly once.
       - name: Resolve version and release gate
         id: version
         shell: pwsh
         env:
           MANUAL_VERSION: ${{ github.event.inputs.version || '' }}
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
-          $rawVersion = ""
-          $isRelease = "false"
-          $shouldBuild = "true"
-          $publishRelease = "false"
-          $isManualVersionedBuild = $env:GITHUB_EVENT_NAME -eq "workflow_dispatch" -and -not [string]::IsNullOrWhiteSpace($env:MANUAL_VERSION)
+          $ErrorActionPreference = "Stop"
+          $versionTagPattern = '^v?(\d+\.\d+\.\d+\.\d+)$'
 
-          if ($env:GITHUB_REF_TYPE -eq "tag") {
-            $rawVersion = $env:GITHUB_REF_NAME
-          } elseif (-not [string]::IsNullOrWhiteSpace($env:MANUAL_VERSION)) {
-            $rawVersion = $env:MANUAL_VERSION
+          # Tag lookups below compare tag objects, so make sure every tag of
+          # origin is present locally.
+          git fetch --tags --force origin *> $null
+          if ($LASTEXITCODE -ne 0) {
+            throw "Cannot fetch tags from origin."
           }
 
-          if (-not [string]::IsNullOrWhiteSpace($rawVersion)) {
-            if ($rawVersion -notmatch '^v?\d+\.\d+\.\d+\.\d+$') {
-              throw "Version tag must match vmajor.minor.patch.build or major.minor.patch.build: $rawVersion"
+          # src/version.h is the single source of truth: it is what the binaries'
+          # FileVersion is compiled from, so it decides the version, the
+          # automatic tag name, and whether a release may be published.
+          function ConvertFrom-VersionHeader([string] $Content) {
+            $parts = @{}
+            foreach ($name in "MAJOR", "MINOR", "PATCH", "BUILD") {
+              $match = [regex]::Match($Content, "#define\s+DORUN_VERSION_$name\s+(\d+)")
+              if (-not $match.Success) {
+                throw "src/version.h is missing DORUN_VERSION_$name"
+              }
+              $parts[$name] = [int]$match.Groups[1].Value
             }
+            return [version]("{0}.{1}.{2}.{3}" -f $parts["MAJOR"], $parts["MINOR"], $parts["PATCH"], $parts["BUILD"])
+          }
 
-            if ($rawVersion -match '^v') {
-              $version = $rawVersion
-            } else {
-              $version = "v$rawVersion"
+          # .NET [version] only exposes Major/Minor/Build/Revision, so the
+          # four version.h segments must be mapped explicitly:
+          # major=Major, minor=Minor, patch=Build, build=Revision.
+          function Get-VersionSegments([version] $Value) {
+            return @{
+              Major = $Value.Major
+              Minor = $Value.Minor
+              Patch = $Value.Build
+              Build = $Value.Revision
             }
+          }
 
-            $currentSeries = ($version -replace '^v', '') -replace '\.\d+$', ''
-            $previousTag = ""
+          function Format-Version([version] $Value) {
+            return "$($Value.Major).$($Value.Minor).$($Value.Build).$($Value.Revision)"
+          }
+
+          function Get-ReleasedVersion([string] $Tag) {
+            $url = "$env:GITHUB_API_URL/repos/$env:GITHUB_REPOSITORY/releases/tags/$Tag"
+            $headers = @{ Authorization = "Bearer $env:GITHUB_TOKEN"; Accept = "application/vnd.github+json" }
             try {
-              $previousTag = (git describe --tags --abbrev=0 HEAD~1 2>$null) ?? ""
+              Invoke-RestMethod -Uri $url -Headers $headers -Method Get *> $null
+              return $true
             } catch {
-              $previousTag = ""
-            }
-
-            if (-not $previousTag) {
-              $isRelease = "true"
-            } else {
-              if ($previousTag -notmatch '^v') {
-                $previousTag = "v$previousTag"
+              $status = $null
+              if ($_.Exception.Response -and $_.Exception.Response.StatusCode) {
+                $status = [int]$_.Exception.Response.StatusCode
               }
-              $previousSeries = ($previousTag -replace '^v', '') -replace '\.\d+$', ''
-              if ($currentSeries -ne $previousSeries) {
-                $isRelease = "true"
-              } elseif (-not $isManualVersionedBuild) {
-                $shouldBuild = "false"
+              if ($status -eq 404) {
+                return $false
               }
+              throw
             }
+          }
 
-            if ($env:GITHUB_REF_TYPE -eq "tag" -and $isRelease -eq "true") {
-              $publishRelease = "true"
+          $headSha = (git rev-parse HEAD | Out-String).Trim()
+          $isBranchPush = $env:GITHUB_EVENT_NAME -eq "push" -and $env:GITHUB_REF_TYPE -eq "branch"
+          $isTagPush = $env:GITHUB_EVENT_NAME -eq "push" -and $env:GITHUB_REF_TYPE -eq "tag"
+          $manualVersion = $env:MANUAL_VERSION.Trim()
+          $isManualDevBuild = $env:GITHUB_EVENT_NAME -eq "workflow_dispatch" -and [string]::IsNullOrWhiteSpace($manualVersion)
+          $isManualVersionedBuild = $env:GITHUB_EVENT_NAME -eq "workflow_dispatch" -and -not [string]::IsNullOrWhiteSpace($manualVersion)
+
+          # The header of the commit that is actually being built.
+          $headerVersion = ConvertFrom-VersionHeader (git show "${headSha}:src/version.h" | Out-String)
+          $pushedVersion = [version]$headerVersion
+          $numericVersion = Format-Version $pushedVersion
+          Write-Host "src/version.h at $headSha = $numericVersion"
+
+          # Every version tag reachable from HEAD, so merges and moved tags do
+          # not confuse the comparison.
+          $knownTags = @()
+          foreach ($tag in (git tag --merged HEAD | ForEach-Object { $_.Trim() })) {
+            $match = [regex]::Match($tag, $versionTagPattern)
+            if (-not $match.Success) {
+              continue
             }
-            if ($isManualVersionedBuild) {
-              $publishRelease = "true"
+            $knownTags += [pscustomobject]@{ Tag = $tag; Version = [version]$match.Groups[1].Value }
+          }
+
+          # Highest version strictly below the header version.
+          $previous = $null
+          foreach ($entry in $knownTags) {
+            if ($entry.Version -lt $pushedVersion -and (-not $previous -or $entry.Version -gt $previous.Version)) {
+              $previous = $entry
             }
+          }
+
+          $changedMajor = $false
+          $changedMinor = $false
+          $changedPatch = $false
+          if (-not $previous) {
+            Write-Host "No older version tag reachable from HEAD; treating every segment as changed."
+            $changedMajor = $true
+            $changedMinor = $true
+            $changedPatch = $true
           } else {
+            Write-Host "Previous reachable version: $($previous.Tag) ($(Format-Version $previous.Version))"
+            $now = Get-VersionSegments $pushedVersion
+            $was = Get-VersionSegments $previous.Version
+            $changedMajor = $now.Major -ne $was.Major
+            $changedMinor = $now.Minor -ne $was.Minor
+            $changedPatch = $now.Patch -ne $was.Patch
+            Write-Host ("Changed segments: major={0} minor={1} patch={2} build={3}" -f `
+              $changedMajor, $changedMinor, $changedPatch, ($now.Build -ne $was.Build))
+          }
+          $changedVersionedSegment = $changedMajor -or $changedMinor -or $changedPatch
+
+          # A tag that already names this header version means version.h was
+          # bumped earlier; a branch push then has nothing new to tag or build.
+          $existingTagForVersion = $knownTags |
+            Where-Object { $_.Version -eq $pushedVersion } |
+            Select-Object -First 1
+          if ($existingTagForVersion) {
+            Write-Host "Version $numericVersion already tagged as $($existingTagForVersion.Tag)"
+          }
+
+          # Tags that point at the commit being built.
+          $currentTags = @(git tag --points-at HEAD | ForEach-Object { $_.Trim() })
+
+          # Tag on this exact commit whose name matches the header version.
+          $matchingTagOnHead = $null
+          foreach ($entry in $knownTags) {
+            if ($entry.Version -eq $pushedVersion -and $currentTags -contains $entry.Tag) {
+              $matchingTagOnHead = $entry
+              break
+            }
+          }
+          $tagMatchesHeader = $null -ne $matchingTagOnHead
+
+          # For a tag push, the tag that triggered the run has to name the header
+          # version itself; a different tag on the same commit must not earn a
+          # release under its own name.
+          $pushedTagMatchesHeader = $false
+          if ($isTagPush) {
+            $pushedMatch = [regex]::Match($env:GITHUB_REF_NAME, $versionTagPattern)
+            if ($pushedMatch.Success -and [version]$pushedMatch.Groups[1].Value -eq $pushedVersion) {
+              $pushedTagMatchesHeader = $true
+            }
+          }
+
+          $version = "v$numericVersion"
+          $autoTag = "false"
+          $shouldBuild = "false"
+          $publishRelease = "false"
+          $tagName = if ($matchingTagOnHead) { $matchingTagOnHead.Tag } else { "" }
+
+          if ($isBranchPush) {
+            if ($existingTagForVersion) {
+              Write-Host "Nothing to do: ${pushedVersion} is already tagged; skipping tag, build, and release."
+            } else {
+              # Fresh version introduced by this push: tag it, and build when a
+              # major, minor, or patch segment changed.
+              $autoTag = "true"
+              $shouldBuild = if ($changedVersionedSegment) { "true" } else { "false" }
+              if (-not $changedVersionedSegment) {
+                Write-Host "Build-only bump to ${numericVersion}: tagging without building."
+              }
+              $tagName = $numericVersion
+            }
+          } elseif ($isTagPush) {
+            # An explicit tag push always builds, even when its name disagrees
+            # with the header; the artifact then carries the header version.
+            $shouldBuild = "true"
+            if (-not $pushedTagMatchesHeader) {
+              Write-Host "Tag $($env:GITHUB_REF_NAME) does not name the header version $numericVersion; building without releasing."
+            }
+            # Releases must be attributed to the tag that was pushed.
+            $tagName = if ($pushedTagMatchesHeader) { $env:GITHUB_REF_NAME } else { "" }
+          } elseif ($isManualVersionedBuild) {
+            # Manual runs choose the commit (an existing tag) explicitly; they
+            # keep working as the repair path for a broken release.
+            $shouldBuild = "true"
+          } elseif ($isManualDevBuild) {
+            $shouldBuild = "true"
+          }
+
+          # Release rules: the artifacts must exist, the tag must point at this
+          # very commit, and a major/minor/patch change earns a release. A
+          # build-only bump never does, and a manual versioned run is the
+          # documented repair path that always publishes.
+          if ($isManualVersionedBuild) {
+            $publishRelease = "true"
+          } elseif ($shouldBuild -eq "true" -and $changedVersionedSegment) {
+            if ($isBranchPush -and $autoTag -eq "true") {
+              # This run creates the tag itself right after the gate.
+              $publishRelease = "true"
+            } elseif ($isTagPush -and $pushedTagMatchesHeader) {
+              $publishRelease = "true"
+            } else {
+              Write-Host "Refusing to publish: no tag pointing at $headSha is named $numericVersion."
+            }
+          } elseif ($shouldBuild -eq "true") {
+            Write-Host "Build-only change: artifact is built, no release is published."
+          }
+
+          if ($publishRelease -eq "true") {
+            $alreadyReleased = Get-ReleasedVersion $tagName
+            if ($alreadyReleased -and -not $isManualVersionedBuild) {
+              Write-Host "Release $tagName already exists; keeping it (a manual run replaces its assets)."
+              $publishRelease = "false"
+            }
+          }
+
+          if ($isManualDevBuild) {
             $version = "dev-$($env:GITHUB_SHA.Substring(0, 7))"
+            $tagName = ""
+            $autoTag = "false"
+            $publishRelease = "false"
+            Write-Host "Dev build: $version (no tag, no release)"
           }
 
           "version=$version" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
-          "is_release=$isRelease" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
+          "tag_name=$tagName" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
+          "auto_tag=$autoTag" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
           "should_build=$shouldBuild" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
           "publish_release=$publishRelease" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
+
+      # version.h changed on master: create the tag here. It has to happen in
+      # this run, because a tag pushed with GITHUB_TOKEN does not start another
+      # workflow run (that also keeps the build count at one per version).
+      - name: Tag the new version
+        if: steps.version.outputs.auto_tag == 'true'
+        shell: pwsh
+        env:
+          NEW_TAG: ${{ steps.version.outputs.tag_name }}
+        run: |
+          $ErrorActionPreference = "Stop"
+          if ([string]::IsNullOrWhiteSpace($env:NEW_TAG)) {
+            throw "No tag name resolved for the automatic tag."
+          }
+
+          $headSha = (git rev-parse HEAD | Out-String).Trim()
+          git rev-parse --verify --quiet "refs/tags/$($env:NEW_TAG)^{commit}" *> $null
+          if ($LASTEXITCODE -eq 0) {
+            Write-Host "Tag $($env:NEW_TAG) already exists locally; leaving it alone."
+            exit 0
+          }
+
+          git tag $env:NEW_TAG $headSha
+          if ($LASTEXITCODE -ne 0) {
+            throw "Could not create tag $($env:NEW_TAG)."
+          }
+          git push origin "refs/tags/$($env:NEW_TAG)"
+          if ($LASTEXITCODE -ne 0) {
+            throw "Could not push tag $($env:NEW_TAG)."
+          }
+          Write-Host "Created and pushed tag $($env:NEW_TAG) at $headSha"
 
       - name: Build static release
         if: steps.version.outputs.should_build == 'true'
@@ -124,42 +372,54 @@ jobs:
           name: DoRun-${{ steps.version.outputs.version }}-windows-x64
           path: dist/*.zip
 
-      - name: Verify manual release tag exists
-        if: github.event_name == 'workflow_dispatch' && github.event.inputs.version != ''
+      - name: Verify release target
+        if: steps.version.outputs.publish_release == 'true'
         shell: pwsh
         env:
-          MANUAL_VERSION: ${{ github.event.inputs.version }}
+          RELEASE_TAG: ${{ steps.version.outputs.tag_name }}
         run: |
-          $rawVersion = $env:MANUAL_VERSION
-          $version = if ($rawVersion -match '^v') { $rawVersion } else { "v$rawVersion" }
-          git rev-parse --verify "$version" *> $null
-          if ($LASTEXITCODE -ne 0) {
-            throw "Manual release version tag does not exist locally after checkout: $version"
+          $ErrorActionPreference = "Stop"
+          $headSha = (git rev-parse HEAD | Out-String).Trim()
+
+          $remoteLines = @(git ls-remote --tags origin "refs/tags/$($env:RELEASE_TAG)")
+          if ($LASTEXITCODE -ne 0 -or $remoteLines.Count -eq 0) {
+            throw "Tag $($env:RELEASE_TAG) does not exist on origin. Push the tag before publishing a release."
           }
 
-          git ls-remote --exit-code --tags origin "$version" *> $null
-          if ($LASTEXITCODE -ne 0) {
-            throw "Manual release version tag does not exist on origin: $version"
+          $entries = @($remoteLines | ForEach-Object {
+            $parts = $_ -split "\s+"
+            [pscustomobject]@{ Sha = $parts[0]; Ref = $parts[1] }
+          })
+          $directSha = ($entries | Where-Object { $_.Ref -eq "refs/tags/$($env:RELEASE_TAG)" } | ForEach-Object { $_.Sha } | Select-Object -First 1)
+          $peeledSha = ($entries | Where-Object { $_.Ref -eq "refs/tags/$($env:RELEASE_TAG)^{}" } | ForEach-Object { $_.Sha } | Select-Object -First 1)
+          $remoteSha = if ($peeledSha) { $peeledSha } else { $directSha }
+
+          if (-not $remoteSha) {
+            throw "Cannot read the commit of tag $($env:RELEASE_TAG) on origin."
           }
+          if ($remoteSha -ne $headSha) {
+            throw "Origin tag $($env:RELEASE_TAG) is $remoteSha but this run built $headSha."
+          }
+          Write-Host "Releasing $($env:RELEASE_TAG) at $headSha"
 
       - name: Publish GitHub Release
-        if: steps.version.outputs.should_build == 'true' && steps.version.outputs.publish_release == 'true'
+        if: steps.version.outputs.publish_release == 'true'
         uses: softprops/action-gh-release@v2
         with:
-          tag_name: ${{ steps.version.outputs.version }}
+          tag_name: ${{ steps.version.outputs.tag_name }}
           name: DoRun ${{ steps.version.outputs.version }}
           files: dist/*.zip
 
-      - name: Note manual dev build
-        if: github.event_name == 'workflow_dispatch' && github.event.inputs.version == ''
+      - name: Note artifact-only build
+        if: steps.version.outputs.should_build == 'true' && steps.version.outputs.publish_release != 'true'
         shell: pwsh
         run: |
-          Write-Host "Manual build ran without version input; artifact version falls back to dev-<sha>, and no GitHub Release is created."
-          Write-Host "Set workflow_dispatch input 'version' to create a versioned zip and release."
+          Write-Host "Built ${{ steps.version.outputs.version }} as a workflow artifact only; no GitHub Release was created."
+          Write-Host "Download it from this run's Artifacts section, or re-run the workflow with a version input to publish a release."
 
-      - name: Note build-only tag skip
-        if: github.ref_type == 'tag' && steps.version.outputs.should_build != 'true'
+      - name: Note tag-only bump
+        if: steps.version.outputs.auto_tag == 'true' && steps.version.outputs.should_build != 'true'
         shell: pwsh
         run: |
-          Write-Host "Skipped build because only the build segment changed for ${{ steps.version.outputs.version }}"
-          Write-Host "Manual workflow_dispatch with a version input can still force a build if needed."
+          Write-Host "Tagged ${{ steps.version.outputs.tag_name }} without building: only the build segment changed."
+          Write-Host "Run the workflow manually with version ${{ steps.version.outputs.tag_name }} to build it anyway."

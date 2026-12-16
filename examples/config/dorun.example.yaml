@@ -2,18 +2,22 @@
 # Copy this file to DoRun.yaml and place it next to DoRun.exe,
 # or under %APPDATA%\DoRun\DoRun.yaml.
 
-# Launcher hotkey:
-# 1 = MOD_ALT
-# 2 = MOD_CONTROL
-# 4 = MOD_SHIFT
-# 8 = MOD_WIN
-HOTKEY_MODIFIERS: 1
-HOTKEY_VK: 32
+# Hotkeys all use one syntax: ^ = Ctrl, ! = Alt, + = Shift, @ = Win, followed by
+# a key name (a letter, a digit, F1..F24, a printable key like ` - = , . / ; ' [ ] \,
+# or a name: space, tab, enter, esc, up/down/left/right, home, end, pgup, pgdn,
+# insert, delete, backspace, capslock, printscreen, scrolllock, pause, apps).
+# The launcher's own hotkey; "!space" is the default.
+HOTKEY: '^space'
+# Legacy spelling of the same hotkey, still read when HOTKEY is absent:
+#   1 = MOD_ALT, 2 = MOD_CONTROL, 4 = MOD_SHIFT, 8 = MOD_WIN; HOTKEY_VK is a
+#   virtual-key code (32 = Space). Prefer HOTKEY above.
+#HOTKEY_MODIFIERS: 1
+#HOTKEY_VK: 32
 HOTKEY_DEBUG_LOG: false
 
 # Launcher-scoped hotkey that copies the selected result's command line to the
-# clipboard while the launcher is open. Same modifier syntax as Command.conf
-# hotkeys: ^ = Ctrl, ! = Alt, + = Shift, @ = Win.
+# clipboard while the launcher is open. Same syntax as every other hotkey
+# (HOTKEY above): ^ = Ctrl, ! = Alt, + = Shift, @ = Win.
 # Defaults to `^+c` when unset. Leave empty or set to `none` to disable.
 COPY_COMMAND_HOTKEY: '^+c'
 
@@ -22,8 +26,12 @@ COPY_COMMAND_HOTKEY: '^+c'
 # when the files change on disk, via `/reload`, or `DoRun.exe /reload`.
 CONFIG_AUTO_RELOAD_SECONDS: 0
 
-# Ditto-like clipboard text history.
-# The popup hotkey uses the same modifier syntax as Command.conf hotkeys
+# A file open/save/folder dialog jumps to the folder of the Explorer or Total
+# Commander window you switch to and back from (old Listary behavior).
+DIALOG_FOLLOW_FILE_MANAGER: true
+
+# Ditto-like clipboard history: text, rich text (RTF), images, and files.
+# The popup hotkey uses the same syntax as every other hotkey
 # (^ = Ctrl, ! = Alt, + = Shift, @ = Win) and is global while DoRun runs.
 # Tapping the hotkey again steps the selection down; releasing its modifiers
 # pastes the selected entry. Shift+hotkey steps up (when Shift is not already
@@ -33,6 +41,26 @@ CLIPBOARD_HISTORY_ENABLED: true
 CLIPBOARD_HOTKEY: '^`'
 CLIPBOARD_HISTORY_MAX_ROWS: 500
 CLIPBOARD_VISIBLE_ITEM_COUNT: 12
+# Chord that opens the selected entry in the configured EDITOR (from VARS.EDITOR,
+# falling back to notepad). Aggregate shortcuts cannot be used here.
+CLIPBOARD_EDIT_HOTKEY: '^e'
+# Which clipboard representations are captured. Files win over images and text
+# when a copy provides several of them (Explorer also copies the file names as
+# text); images win over text (Paint and Snipping Tool copy a bitmap).
+CLIPBOARD_CAPTURE_TEXT: true
+CLIPBOARD_CAPTURE_RICH_TEXT: true
+CLIPBOARD_CAPTURE_IMAGES: true
+CLIPBOARD_CAPTURE_FILES: true
+# Copy rich text back as plain text only, so no application receives the RTF
+# format any more (useful when pasting into editors that keep source formatting).
+CLIPBOARD_RICH_TEXT_AS_PLAIN: false
+# Never record what these applications copy. Values are matched against the
+# process file name and support `*` and `?` wildcards. Applications can also
+# opt out per copy with the standard Windows clipboard-history formats.
+CLIPBOARD_HISTORY_IGNORE_PROCESSES:
+  - "keepass*.exe"
+  - "1password.exe"
+  - "bitwarden.exe"
 
 # Launcher appearance.
 # `LAUNCHER_CORNER_RADIUS` uses pixels after DPI scaling. Set to 0 to disable rounded corners.
@@ -58,7 +86,10 @@ LAUNCHER_SEARCH_BG_COLOR: '#FCFDFF'
 # Optional variables that Command.conf can reference as `${NAME}`.
 # Define new variables under `VARS` to avoid conflicts with DoRun settings.
 # For compatibility, old top-level scalar variables still work, but `VARS` wins.
-# `EDITOR` is used by `/config` and `/cmdconfig`.
+# `EDITOR` is used by `/config` and `/cmdconfig`, and is the editor the
+# aliasc-generated `Edit*` commands run (`& $env:EDITOR <path>`): when it is set
+# here it wins over the inherited `EDITOR` environment variable, and the
+# environment value is only used when this is empty.
 # `VIEWER` is used by `/view`. When empty, falls back to `EDITOR` then Shell.
 # `VIEWER` can reference `${EDITOR}`, e.g.: '${EDITOR} --view'
 # Runtime variables `${CMD}`, `${CWD}`, and `${CWD_FLAG}` expand at launch time:
@@ -91,6 +122,57 @@ ALIASES:
   # when FILE is missing, and SHORTCUT_MAP may be used on its own.
   #SHORTCUT_MAP: 'C:\~\.config\ShortcutMap.yaml'
 
+# Optional scoopx integration: import what scoopx has cached, so packages that
+# were run once with `scoopx <pkg>` but never installed are also searchable.
+# Requires scoopx 1.11.0+ (`scoopx cache export`).
+#
+# This whole block is optional: without it DoRun adopts the cache as soon as
+# %LOCALAPPDATA%\scoopx\cache exists and `scoopx` is on PATH. Keep the block
+# only to change something - ENABLED: 0 turns the import off.
+#SCOOPX:
+  # 'scoopx' through PATH, or a full path to scoopx.bat.
+  #BIN: 'scoopx'
+  # Optional --data-dir for a cache root outside %LOCALAPPDATA%\scoopx.
+  #DATA_DIR: 'D:\scoopx'
+  #ENABLED: 1
+  # Optional. Re-run the export every N minutes even when nothing changed.
+  # Default 0: import once, then only when the cache changes.
+  #REFRESH_MINUTES: 10
+  # 'direct' runs the cached exe with the package's env (fast, no console).
+  # 'scoopx' re-enters scoopx (also covers shims/scripts, slower).
+  #LAUNCH_MODE: 'scoopx'
+  # 0 = SW_HIDE, 1 = SW_SHOWNORMAL (default).
+  #SHOW_WINDOW: 1
+  #SHOW_DESCRIPTION: 1
+
+# File search through Everything (optional).
+#
+# Uses the index that Everything already maintains, so DoRun adds no index of
+# its own. Requires Everything to be installed and running in the background,
+# and Everything64.dll from Everything-SDK.zip (MIT) - the Everything installer
+# does not ship it. Results appear under the command matches in the launcher; a
+# Ctrl+Enter there reveals the file instead of opening it.
+FILE_SEARCH_ENABLED: false
+# Load Everything64.dll at startup instead of on the first query.
+FILE_SEARCH_PRELOAD: false
+# Cap for one query.
+FILE_SEARCH_MAX_RESULTS: 200
+# Everything's own match options, passed through untouched.
+FILE_SEARCH_MATCH_PATH: false
+FILE_SEARCH_MATCH_CASE: false
+FILE_SEARCH_REGEX: false
+# Always appended to the query (Everything syntax; spaces mean AND).
+FILE_SEARCH_QUERY_SUFFIX: ''
+# Ctrl+Enter: ${PATH} is the full path, ${FILE_DIR} its folder.
+FILE_SEARCH_REVEAL_COMMAND: 'explorer.exe /select,"${PATH}"'
+# Ctrl+F opens Everything's own window with the current query.
+OPEN_IN_EVERYTHING_HOTKEY: '^f'
+# Start Everything.exe -startup once when a query finds it unreachable.
+FILE_AUTOSTART_EVERYTHING: false
+# Explicit DLL path; empty = probe (DoRun's own everything\ folder, Everything's
+# install directory, Program Files, then PATH).
+EVERYTHING_DLL: ''
+
 HISTORY_ENABLED: 1
 HISTORY_DB_PATH: ''
 HISTORY_RANK_SUM_LIMIT: 5000
@@ -101,13 +183,22 @@ HISTORY_RECENCY_ENABLED: 1
 HISTORY_FUZZY_ENABLED: 1
 
 # Global defaults for directory indexing.
-INDEX_INCLUDE_PATHEXT: true
+# There is no implicit extension list: a directory only indexes what
+# INDEX_EXTENSIONS names, plus PATHEXT when INDEX_INCLUDE_PATHEXT is true.
+INDEX_INCLUDE_PATHEXT: false
 INDEX_RECURSIVE: true
+# How many levels below each PATH to descend. -1 = no limit (default),
+# 0 = the directory itself only, 1 = one level below it, ... (clamped to -1..255).
+# Only used while INDEX_RECURSIVE is true.
+INDEX_MAX_DEPTH: -1
 INDEX_EXTENSIONS:
   - '.exe'
   - '.lnk'
 
 # Each indexed directory is defined once and can override the globals above.
+# PATH accepts `%VAR%` and `${VARS}` (e.g. '%APPDATA%\Microsoft\Windows\Start Menu\');
+# a relative PATH resolves against this file. INDEX_EXCLUDE_DIRS expands the same way.
+# A DIR that names INDEX_EXTENSIONS replaces the global list for that folder.
 DIR:
   - PATH: 'C:\Windows\System32'
     INDEX_RECURSIVE: false
@@ -118,6 +209,8 @@ DIR:
       - '.exe'
       - '.lnk'
       - '.cmd'
+    # Program Files is deep; four levels find the usual <vendor>\<app>\<bin> layout.
+    INDEX_MAX_DEPTH: 4
     # Exclude subdirectories from this PATH. Relative entries are resolved under PATH.
     INDEX_EXCLUDE_DIRS:
       - 'WindowsApps'
