@@ -8939,6 +8939,31 @@ void SkipCommandBlock(std::wistream& stream) {
     }
 }
 
+// SkipCommandBlock for a line list: returns the index of the closing `}` (or the
+// end of the list) so the caller's ++ moves past the block. Same depth rules as
+// the stream version above.
+size_t SkipCommandBlockAt(const std::vector<std::wstring>& lines, size_t index) {
+    int depth = 1;
+    while (index + 1 < lines.size()) {
+        ++index;
+        const std::wstring trimmedLine = Trim(lines[index]);
+        if (IsCommandCommentLine(trimmedLine)) {
+            continue;
+        }
+        if (trimmedLine == L"}") {
+            --depth;
+            if (depth <= 0) {
+                return index;
+            }
+            continue;
+        }
+        if (trimmedLine == L"{" || trimmedLine.ends_with(L"{")) {
+            ++depth;
+        }
+    }
+    return index + 1;
+}
+
 std::vector<std::wstring> ReadNestedCommandBlock(std::wistream& stream) {
     std::vector<std::wstring> lines;
     std::wstring line;
@@ -9007,6 +9032,110 @@ std::optional<std::pair<std::wstring, std::wstring>> ParseCommandPropertyLine(st
         return std::nullopt;
     }
     return std::make_pair(std::move(key), std::move(value));
+}
+
+// Which characters of a command line sit inside a double-quoted argument. A
+// quote escaped with `\` does not toggle, so a quoted argument keeps its braces
+// out of the property-block detection below.
+std::vector<bool> BuildCommandQuoteMask(std::wstring_view text) {
+    std::vector<bool> quoted(text.size(), false);
+    bool inQuotes = false;
+    bool escaped = false;
+    for (size_t index = 0; index < text.size(); ++index) {
+        quoted[index] = inQuotes;
+        const wchar_t ch = text[index];
+        if (escaped) {
+            escaped = false;
+            continue;
+        }
+        if (ch == L'\\') {
+            escaped = true;
+            continue;
+        }
+        if (ch == L'"') {
+            inQuotes = !inQuotes;
+        }
+    }
+    return quoted;
+}
+
+// Splits a trailing `{ ... }` property block off an item line, so
+// `TunnelExpert:ssh -fN tunnel-expert{ keep_alive: crash_only }` stays an item
+// with a watchdog instead of a command that ends in braces. The text counts as
+// a block only when the whole brace group closes at the end of the line and
+// every `;`-separated piece parses as `key: value`, so a command that happens to
+// use braces keeps its text.
+bool SplitTrailingInlinePropertyBlock(std::wstring* line, std::vector<std::wstring>* propertyLines) {
+    if (line == nullptr) {
+        return false;
+    }
+    const std::wstring text = *line;
+    const std::vector<bool> quoted = BuildCommandQuoteMask(text);
+
+    // The last brace group that opens at depth 0 and closes on the last character
+    // is the candidate; anything before it stays the command line.
+    size_t openIndex = std::wstring::npos;
+    size_t closeIndex = std::wstring::npos;
+    size_t currentOpen = std::wstring::npos;
+    int depth = 0;
+    for (size_t index = 0; index < text.size(); ++index) {
+        if (quoted[index]) {
+            continue;
+        }
+        if (text[index] == L'{') {
+            if (depth == 0) {
+                currentOpen = index;
+            }
+            ++depth;
+        } else if (text[index] == L'}') {
+            if (depth == 0) {
+                return false;
+            }
+            --depth;
+            if (depth == 0) {
+                openIndex = currentOpen;
+                closeIndex = index;
+            }
+        }
+    }
+    if (depth != 0 || openIndex == std::wstring::npos || closeIndex + 1 != text.size()) {
+        return false;
+    }
+
+    const std::wstring content = text.substr(openIndex + 1, closeIndex - openIndex - 1);
+    const std::vector<bool> contentQuoted = BuildCommandQuoteMask(content);
+    std::vector<std::wstring> pieces;
+    std::wstring current;
+    for (size_t index = 0; index < content.size(); ++index) {
+        const wchar_t ch = content[index];
+        if (!contentQuoted[index] && (ch == L';' || ch == L'\n')) {
+            pieces.push_back(Trim(current));
+            current.clear();
+            continue;
+        }
+        current.push_back(ch);
+    }
+    pieces.push_back(Trim(current));
+
+    bool sawProperty = false;
+    for (const std::wstring& piece : pieces) {
+        if (piece.empty()) {
+            continue;
+        }
+        if (!ParseCommandPropertyLine(piece)) {
+            return false;
+        }
+        sawProperty = true;
+    }
+    if (!sawProperty) {
+        return false;
+    }
+
+    *line = Trim(text.substr(0, openIndex));
+    if (propertyLines != nullptr) {
+        *propertyLines = std::move(pieces);
+    }
+    return true;
 }
 
 std::optional<RunningProcessPolicy> ParseRunningProcessPolicy(std::wstring_view text) {
@@ -10224,42 +10353,75 @@ void LoadCommandItems(bool appendToResultItems = true) {
     }
     stream.imbue(std::locale(".UTF-8"));
 
+    // The file is read as a line list so an item can consume the property block
+    // that belongs to it (`name:command` followed by `{ ... }`) without taking
+    // lines another item still needs.
+    std::vector<std::wstring> lines;
     std::wstring line;
     while (std::getline(stream, line)) {
-        const std::wstring trimmedLine = Trim(line);
+        lines.push_back(line);
+    }
+
+    for (size_t lineIndex = 0; lineIndex < lines.size(); ++lineIndex) {
+        std::wstring trimmedLine = Trim(lines[lineIndex]);
         if (IsCommandCommentLine(trimmedLine)) {
             continue;
         }
         if (IsCommandBlockStart(trimmedLine, L"STARTUP")) {
-            SkipCommandBlock(stream);
+            lineIndex = SkipCommandBlockAt(lines, lineIndex);
             continue;
         }
         if (IsCommandBlockStart(trimmedLine, L"CRON")) {
-            SkipCommandBlock(stream);
+            lineIndex = SkipCommandBlockAt(lines, lineIndex);
             continue;
         }
         if (IsCommandBlockStart(trimmedLine, L"HOTKEY") || IsCommandBlockStart(trimmedLine, L"HOTKEYS")) {
-            SkipCommandBlock(stream);
+            lineIndex = SkipCommandBlockAt(lines, lineIndex);
             continue;
+        }
+
+        // A block can be written on the item line (`name:command{` and the
+        // properties on the following lines, or `name:command{ keep_alive:
+        // crash_only }` all on one line) or opened on the line after the item.
+        // All three forms belong to the item: a plain Command.conf line has no
+        // other way to carry working_directory, host_filter or keep_alive, and
+        // the old reader silently skipped the block and dropped the item.
+        std::vector<std::wstring> inlineProperties;
+        const bool hasInlinePropertyBlock = SplitTrailingInlinePropertyBlock(&trimmedLine, &inlineProperties);
+        bool hasOpenPropertyBlock = false;
+        if (!hasInlinePropertyBlock && trimmedLine.ends_with(L"{")) {
+            trimmedLine.pop_back();
+            trimmedLine = Trim(trimmedLine);
+            hasOpenPropertyBlock = true;
         }
 
         std::vector<std::wstring> fields = SplitCommandFields(trimmedLine);
+        const bool blockStartsOnNextLine = !hasOpenPropertyBlock && !hasInlinePropertyBlock &&
+            lineIndex + 1 < lines.size() && Trim(lines[lineIndex + 1]) == L"{";
+        // `name::{` keeps meaning "the block is the batch script": the command
+        // field of that line stays empty. A block after a real command carries
+        // properties instead, so the same `{` never means two things.
+        const bool startsInlineBatch = (hasOpenPropertyBlock || blockStartsOnNextLine) &&
+            fields.size() >= 2 && fields[1].empty();
+        const bool startsPropertyBlock = !startsInlineBatch &&
+            (hasOpenPropertyBlock || blockStartsOnNextLine || hasInlinePropertyBlock);
 
-        bool startsInlineBatch = false;
-        if (fields.size() >= 2 && fields[1].empty() && trimmedLine.ends_with(L"{")) {
-            if (fields.back() == L"{") {
-                fields.pop_back();
-                startsInlineBatch = true;
-            } else if (!fields.back().empty() && fields.back().back() == L'{') {
-                fields.back().pop_back();
-                fields.back() = Trim(fields.back());
-                startsInlineBatch = true;
-            }
+        std::vector<std::wstring> blockLines;
+        bool blockClosed = true;
+        if (startsInlineBatch || startsPropertyBlock) {
+            blockClosed = !(hasOpenPropertyBlock || blockStartsOnNextLine);
         }
-
-        if (!startsInlineBatch && trimmedLine.ends_with(L"{") && !IsCommandCommentLine(trimmedLine)) {
-            SkipCommandBlock(stream);
-            continue;
+        if (!blockClosed) {
+            size_t blockIndex = hasOpenPropertyBlock ? lineIndex + 1 : lineIndex + 2;
+            while (blockIndex < lines.size()) {
+                if (Trim(lines[blockIndex]) == L"}") {
+                    blockClosed = true;
+                    break;
+                }
+                blockLines.push_back(lines[blockIndex]);
+                ++blockIndex;
+            }
+            lineIndex = blockIndex;
         }
 
         if (fields.size() < 2) {
@@ -10269,6 +10431,13 @@ void LoadCommandItems(bool appendToResultItems = true) {
         LaunchItem item {};
         item.name = ExpandCommandVariables(UnescapeCommandField(StripOuterQuotes(fields[0])));
         item.sourceKind = ItemSourceKind::CommandConf;
+
+        if (!blockClosed) {
+            // An unterminated property block is a typo; dropping the item is
+            // better than applying half of it and letting its lines leak into
+            // the item list.
+            continue;
+        }
 
         if (startsInlineBatch) {
             if (fields.size() > 2 && !fields[2].empty()) {
@@ -10282,23 +10451,33 @@ void LoadCommandItems(bool appendToResultItems = true) {
             }
 
             std::wstring script;
-            bool closed = false;
-            while (std::getline(stream, line)) {
-                if (Trim(line) == L"}") {
-                    closed = true;
-                    break;
-                }
-                script += line;
+            for (const std::wstring& blockLine : blockLines) {
+                script += blockLine;
                 script += L"\n";
-            }
-            if (!closed) {
-                continue;
             }
             item.inlineBatchScript = std::move(script);
             item.description = item.inlineBatchScript;
         } else {
             if (!ApplyCommandOptionsFromFields(item, fields, 1)) {
                 continue;
+            }
+            // Command options first, then the block, so a block can override the
+            // positional fields (`name:cmd:old-cwd{ working_directory: new }`).
+            for (const std::wstring& propertyLine : blockLines) {
+                const std::wstring trimmedPropertyLine = Trim(propertyLine);
+                if (trimmedPropertyLine.empty() || IsCommandCommentLine(trimmedPropertyLine)) {
+                    continue;
+                }
+                if (const std::optional<std::pair<std::wstring, std::wstring>> property =
+                        ParseCommandPropertyLine(trimmedPropertyLine)) {
+                    ApplyCommandProperty(item, property->first, property->second);
+                }
+            }
+            for (const std::wstring& propertyLine : inlineProperties) {
+                if (const std::optional<std::pair<std::wstring, std::wstring>> property =
+                        ParseCommandPropertyLine(propertyLine)) {
+                    ApplyCommandProperty(item, property->first, property->second);
+                }
             }
         }
 

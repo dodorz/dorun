@@ -727,11 +727,39 @@ Running-process policies include:
 - queue launches
 - queue once
 
+### Item property blocks
+
+Every plain item line may carry a property block (the same keys the `STARTUP`,
+`CRON` and `HOTKEY` blocks accept), written in one of three forms:
+
+```conf
+# block on the item line, closed on its own line
+TunnelExpert:ssh -fN tunnel-expert{
+    keep_alive: crash_only
+    show_window: 0
+}
+
+# the same keys on the item line itself
+RCloneMac:"ssh -N -L 127.0.0.1:50300:127.0.0.1:10022 tclh"{ keep_alive: crash_only }
+
+# or opened on the next line
+Mihomo:%SCOOP%\apps\Mihomo\current\mihomo.exe
+    {
+    keep_alive: crash_only
+    }
+```
+
+Inline properties are separated by `;` or a newline. Command options from the
+positional fields are applied first, so a block can override them. A line that
+ends in `{` but whose brace group does not parse as `key: value` text stays part
+of the command line. A block that is never closed drops the item instead of
+applying half of it.
+
 ### Keep-alive
 
 `keep_alive` makes DoRun restart an item after it exits. It is off by default
 and read from the same property block as the options above, so it works for
-`CRON`, `HOTKEY`, `STARTUP` and named-group entries alike:
+plain items, `CRON`, `HOTKEY`, `STARTUP` and named-group entries alike:
 
 ```conf
 0 * * * * "C:\Tool\Sync.exe":"C:\Tool" {
@@ -755,9 +783,16 @@ Notes:
 
 - `crash_only` decides on the exit code. Closing a GUI window normally reports
   0, so a window the user closed stays closed. A program that exits non-zero on
-  a normal shutdown is restarted anyway, so `on` is opt-in.
+  a normal shutdown is restarted anyway, so `on` is opt-in. A console program
+  that the user closes usually exits non-zero, so `crash_only` restarts it.
 - A failed first launch installs no watchdog: a command that cannot start is
   never retried in a loop.
+- The watchdog watches the process the item starts. A launcher that detaches
+  (`cmd /c start ...`, `Start-Process`, `ssh -f` on hosts where OpenSSH honours
+  it) exits right away, usually with 0, so `crash_only` never sees the death of
+  the real process: run the long-lived process in the foreground instead.
+  Windows OpenSSH (tested 9.5p2) keeps `ssh` in the foreground even with `-f`,
+  so `ssh -fN <alias>` is watched itself.
 - The watchdog relaunch bypasses the running-process policy; that policy still
   governs what a scheduled trigger does.
 - DoRun quitting, `/reload` and `/kill <name>` all stop the watch. DoRun exiting
